@@ -16,8 +16,23 @@ Item {
     readonly property int fixedWidth: shouldHide ? 0 : Plasmoid.configuration.panelWidth
     readonly property int fontSizeCfg: Plasmoid.configuration.panelFontSize
 
-    readonly property var currentLine: (backend.activeLineIndex >= 0 && backend.activeLineIndex < backend.lines.length)
-        ? backend.lines[backend.activeLineIndex]
+    // Line shown in the panel. Hands off to the next line a little early once every word of
+    // the current line is done, so the incoming line has finished fading in when it starts.
+    readonly property int shownLineIndex: {
+        const lines = backend.lines;
+        const idx = backend.activeLineIndex;
+        if (!lines || idx + 1 >= lines.length) {
+            return idx;
+        }
+        const next = lines[idx + 1];
+        const cur = idx >= 0 ? lines[idx] : null;
+        const curTokens = cur ? cur.tokens : [];
+        const curDone = !cur || !curTokens || curTokens.length === 0
+            || backend.displayPosNs >= curTokens[curTokens.length - 1].endNs;
+        return (curDone && backend.displayPosNs >= next.timeNs - 260000000) ? idx + 1 : idx;
+    }
+    readonly property var currentLine: (shownLineIndex >= 0 && shownLineIndex < backend.lines.length)
+        ? backend.lines[shownLineIndex]
         : null
     readonly property bool showWordLyrics: backend.alt === "lyric" && currentLine !== null && currentLine.tokens && currentLine.tokens.length > 0
 
@@ -28,10 +43,32 @@ Item {
     Layout.maximumWidth: fixedWidth
     Layout.fillHeight: true
 
-    Connections {
-        target: root.backend
-        function onActiveLineIndexChanged() {
-            lineEnterAnim.restart();
+    onShownLineIndexChanged: showLine(shownLineIndex)
+    Component.onCompleted: Qt.callLater(() => root.showLine(root.shownLineIndex))
+
+    // Two slots: the front one shows the current line, the back one is pre-built with the
+    // next line so a line change is a pure crossfade (no item creation, no pan slide).
+    function showLine(idx) {
+        const slotA = lyricSlots.itemAt(0);
+        const slotB = lyricSlots.itemAt(1);
+        if (!slotA || !slotB) {
+            return;
+        }
+        const front = slotA.front ? slotA : slotB;
+        const back = slotA.front ? slotB : slotA;
+        if (front.lineIndex === idx) {
+            return;
+        }
+        back.lineIndex = idx;
+        back.front = true;
+        front.front = false;
+        back.enter();
+        front.leave();
+    }
+
+    function preload(slot) {
+        if (!slot.front) {
+            slot.lineIndex = root.shownLineIndex + 1;
         }
     }
 
@@ -61,70 +98,108 @@ Item {
             id: lineSlideContainer
             anchors.fill: parent
 
-            ParallelAnimation {
-                id: lineEnterAnim
-                NumberAnimation {
-                    target: lineSlideContainer
-                    property: "opacity"
-                    from: 0.30
-                    to: 1.0
-                    duration: 190
-                    easing.type: Easing.OutCubic
-                }
-                NumberAnimation {
-                    target: lineSlideContainer
-                    property: "y"
-                    from: 5
-                    to: 0
-                    duration: 190
-                    easing.type: Easing.OutCubic
-                }
-            }
+            Repeater {
+                id: lyricSlots
+                model: 2
 
-            Item {
-                id: wordTrackWrapper
-                visible: root.showWordLyrics
-                anchors.verticalCenter: parent.verticalCenter
-                height: wordLine.contentHeight + 10
-                width: wordLine.contentWidth
+                delegate: Item {
+                    id: slot
 
-                property real targetPanX: {
-                    if (wordLine.contentWidth <= lyricViewport.width) {
-                        return (lyricViewport.width - wordLine.contentWidth) * 0.5;
+                    property int lineIndex: -1
+                    required property int index
+                    property bool front: index === 0
+                    property bool panAnimated: false
+                    readonly property var line: (lineIndex >= 0 && lineIndex < root.backend.lines.length)
+                        ? root.backend.lines[lineIndex]
+                        : null
+
+                    width: lyricViewport.width
+                    height: lyricViewport.height
+                    opacity: 0
+                    Component.onCompleted: opacity = front ? 1 : 0
+                    visible: root.showWordLyrics && opacity > 0.002
+
+                    function enter() {
+                        leaveAnim.stop();
+                        slot.panAnimated = false;
+                        panSettle.restart();
+                        enterAnim.restart();
                     }
-                    const focusCenter = wordLine.activeWordX + wordLine.activeWordWidth * 0.5;
-                    const desired = (lyricViewport.width * 0.45) - focusCenter;
-                    const minX = lyricViewport.width - wordLine.contentWidth;
-                    return Math.max(minX, Math.min(0, desired));
-                }
+                    function leave() {
+                        enterAnim.stop();
+                        leaveAnim.restart();
+                    }
 
-                x: targetPanX
-                Behavior on x {
-                    NumberAnimation { duration: 280; easing.type: Easing.OutCubic }
-                }
+                    onLineIndexChanged: {
+                        slot.panAnimated = false;
+                        panSettle.restart();
+                    }
 
-                opacity: backend.isPlaying ? 1.0 : 0.60
-                Behavior on opacity { NumberAnimation { duration: 200 } }
+                    Timer {
+                        id: panSettle
+                        interval: 120
+                        onTriggered: slot.panAnimated = true
+                    }
 
-                SpicyWordLine {
-                    id: wordLine
-                    anchors.verticalCenter: parent.verticalCenter
-                    tokens: root.currentLine ? root.currentLine.tokens : []
-                    displayPosNs: backend.displayPosNs
-                    lineActive: true
-                    isPastLine: false
-                    singleLine: true
-                    fontFamily: "Noto Sans"
-                    fontSize: root.fontSizeCfg
-                    fontWeight: Font.Bold
-                    baseColor: Qt.rgba(1, 1, 1, 0.36)
-                    litColor: "#ffffff"
-                    accentColor: "#ffffff"
-                    enableGlow: true
-                    glowStrength: 0.9
-                    sungGlow: 0.32
-                    glowRadius: 8
-                    motion: 0.85
+                    ParallelAnimation {
+                        id: enterAnim
+                        NumberAnimation { target: slot; property: "opacity"; to: 1; duration: 320; easing.type: Easing.OutCubic }
+                        NumberAnimation { target: slot; property: "y"; from: 7; to: 0; duration: 380; easing.type: Easing.OutCubic }
+                    }
+
+                    SequentialAnimation {
+                        id: leaveAnim
+                        ParallelAnimation {
+                            NumberAnimation { target: slot; property: "opacity"; to: 0; duration: 240; easing.type: Easing.InOutCubic }
+                            NumberAnimation { target: slot; property: "y"; to: -7; duration: 300; easing.type: Easing.InOutCubic }
+                        }
+                        ScriptAction { script: root.preload(slot) }
+                    }
+
+                    Item {
+                        id: wordTrackWrapper
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: wordLine.contentHeight + 10
+                        width: wordLine.contentWidth
+
+                        x: {
+                            if (wordLine.contentWidth <= lyricViewport.width) {
+                                return (lyricViewport.width - wordLine.contentWidth) * 0.5;
+                            }
+                            const focusCenter = wordLine.activeWordX + wordLine.activeWordWidth * 0.5;
+                            const desired = (lyricViewport.width * 0.45) - focusCenter;
+                            const minX = lyricViewport.width - wordLine.contentWidth;
+                            return Math.max(minX, Math.min(0, desired));
+                        }
+                        Behavior on x {
+                            enabled: slot.panAnimated
+                            NumberAnimation { duration: 420; easing.type: Easing.OutCubic }
+                        }
+
+                        opacity: root.backend.isPlaying ? 1.0 : 0.60
+                        Behavior on opacity { NumberAnimation { duration: 200 } }
+
+                        SpicyWordLine {
+                            id: wordLine
+                            anchors.verticalCenter: parent.verticalCenter
+                            tokens: slot.line ? slot.line.tokens : []
+                            displayPosNs: root.backend.displayPosNs
+                            lineActive: true
+                            isPastLine: false
+                            singleLine: true
+                            fontFamily: "Noto Sans"
+                            fontSize: root.fontSizeCfg
+                            fontWeight: Font.Bold
+                            baseColor: Qt.rgba(1, 1, 1, 0.36)
+                            litColor: "#ffffff"
+                            accentColor: "#ffffff"
+                            enableGlow: true
+                            glowStrength: 0.9
+                            sungGlow: 0.32
+                            glowRadius: 8
+                            motion: 0.85
+                        }
+                    }
                 }
             }
 

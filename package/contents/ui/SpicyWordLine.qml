@@ -25,6 +25,10 @@ Item {
     property bool singleLine: false
     property real maxWidth: 380
     property bool enableGlow: true
+    // Build per-letter items even while the line is idle, so activating it needs no rebuild
+    property bool splitLetters: lineActive
+    // 0..1 master fade for the halo (lets the popup fade glow out instead of popping it)
+    property real glowLevel: 1.0
 
     // Look & feel
     property real glowStrength: 0.95 // halo opacity at the peak of a word
@@ -35,9 +39,9 @@ Item {
     // Motion tuning (font-relative where it matters)
     readonly property real sweepEdge: 1.6    // softness of the light front, in letters
     readonly property real waveWidth: 2.4     // how many letters move together
-    readonly property real restLift: 0.035    // em a sung letter stays raised
-    readonly property real peakLift: 0.13     // em of extra float while singing
-    readonly property real peakScale: 0.08    // extra scale at the top of the swell
+    readonly property real restLift: 0.02     // em a sung letter stays raised
+    readonly property real peakLift: 0.05     // em of extra float while singing
+    readonly property real peakScale: 0.025   // extra scale at the top of the swell
     readonly property double minWaveNs: 420000000
     readonly property double glowAttackNs: 140000000
     readonly property double glowReleaseNs: 700000000
@@ -172,8 +176,10 @@ Item {
 
             readonly property var d: modelData
             readonly property bool animated: root.lineActive
+            readonly property bool lettered: root.splitLetters && d.split
+            readonly property int n: lettered ? d.n : 1
             readonly property double dur: d.endNs - d.startNs
-            readonly property double waveDur: Math.max(dur, root.minWaveNs + d.n * 35000000)
+            readonly property double waveDur: Math.max(dur, root.minWaveNs + n * 35000000)
             readonly property double settleNs: Math.max(waveDur, dur + root.glowReleaseNs)
             // Time since the word started, clamped so finished / future words stop changing.
             readonly property double t: Math.max(-1, Math.min(root.pos - d.startNs, settleNs + 1))
@@ -181,17 +187,17 @@ Item {
             readonly property real progress: root.clamp01(t / dur)
             readonly property real eased: root.sinOut(progress)
             // Light front and motion wave, both measured in letters
-            readonly property real sweep: eased * (d.n - 1 + root.sweepEdge)
-            readonly property real wave: root.sinOut(t / waveDur) * (d.n - 1 + root.waveWidth)
+            readonly property real sweep: eased * (n - 1 + root.sweepEdge)
+            readonly property real wave: root.sinOut(t / waveDur) * (n - 1 + root.waveWidth)
             // Long, held words get a bigger float (Beautiful Lyrics "emphasis")
             readonly property real amp: root.motion * (0.55 + 0.45 * root.clamp01((dur - 250000000) / 900000000))
             readonly property real glow: {
-                if (!root.enableGlow || !animated || t <= 0) {
+                if (!root.enableGlow || root.glowLevel <= 0 || t <= 0) {
                     return 0;
                 }
                 const attack = root.smooth(t / root.glowAttackNs);
                 const release = 1 - root.smooth((t - dur) / root.glowReleaseNs);
-                return Math.max(attack * release, root.sungGlow * attack);
+                return root.glowLevel * Math.max(attack * release, root.sungGlow * attack);
             }
 
             width: d.width
@@ -230,16 +236,16 @@ Item {
                 height: word.height
 
                 Repeater {
-                    model: (word.animated && word.d.split) ? word.d.units : word.d.whole
+                    model: word.lettered ? word.d.units : word.d.whole
 
                     delegate: Item {
                         id: unit
                         required property var modelData
                         required property int index
 
-                        readonly property bool sweepMode: word.animated && !word.d.split
+                        readonly property bool sweepMode: word.animated && !word.lettered
                         readonly property real lit: word.animated
-                            ? (word.d.split ? root.smooth((word.sweep - index) / root.sweepEdge) : 0)
+                            ? (word.lettered ? root.smooth((word.sweep - index) / root.sweepEdge) : 0)
                             : (root.isPastLine ? 1 : 0)
                         readonly property real phase: word.animated
                             ? root.clamp01((word.wave - index) / root.waveWidth)

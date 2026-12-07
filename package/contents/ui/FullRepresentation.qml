@@ -356,7 +356,10 @@ Item {
                                 baseColor: Qt.rgba(1, 1, 1, 0.34)
                                 litColor: "#ffffff"
                                 accentColor: root.accentColor
-                                enableGlow: lineDelegate.isActive
+                                enableGlow: true
+                                splitLetters: lineDelegate.dist <= 1
+                                glowLevel: lineDelegate.isActive ? 1.0 : 0.0
+                                Behavior on glowLevel { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
                                 glowStrength: 1.0
                                 sungGlow: 0.22
                                 glowRadius: 12

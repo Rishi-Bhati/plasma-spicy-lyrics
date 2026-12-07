@@ -27,6 +27,7 @@ Item {
     property real percentage: 0
     property double lengthNs: 0
     property double serverPosNs: 0
+    property double serverStampMs: 0 // wall clock when serverPosNs was received
     property double displayPosNs: 0
     property string fallbackText: ""
     property bool hasWordSync: false
@@ -221,7 +222,8 @@ Item {
 
             const pos = Number(info.position || 0);
             root.serverPosNs = pos;
-            if (trackChanged || root.status !== "Playing" || Math.abs(root.displayPosNs - pos) > 750000000) {
+            root.serverStampMs = Date.now();
+            if (trackChanged || root.status !== "Playing" || Math.abs(root.displayPosNs - pos) > 400000000) {
                 root.displayPosNs = pos;
             }
         }
@@ -291,11 +293,15 @@ Item {
     function seekToSeconds(sec) {
         const clamped = Math.max(0, Math.round(sec));
         root.displayPosNs = clamped * 1000000000;
+        root.serverPosNs = root.displayPosNs;
+        root.serverStampMs = Date.now();
         runPlayerControl("position " + clamped + "s");
     }
     function seekToLine(lineIndex) {
         if (lineIndex >= 0 && lineIndex < root.lines.length) {
             root.displayPosNs = root.lines[lineIndex].timeNs;
+            root.serverPosNs = root.displayPosNs;
+            root.serverStampMs = Date.now();
             root.activeLineIndex = lineIndex;
             runPlayerControl("position --lyric " + (lineIndex + 1));
         }
@@ -304,10 +310,16 @@ Item {
     FrameAnimation {
         running: root.isPlaying && root.animationNeeded && (root.alt === "lyric" || root.alt === "music")
         onTriggered: {
-            // Smooth monotonic PLL sync: gently adjust playback rate to stay locked to serverPosNs without jumps
-            const driftSec = (root.serverPosNs - root.displayPosNs) / 1000000000;
-            const rate = Math.max(0.85, Math.min(1.20, 1.0 + driftSec * 0.75));
-            const nextPos = root.displayPosNs + frameTime * rate * 1000000000;
+            // waybar-lyric only reports on change (every ~0.2-1.3s), so extrapolate the last
+            // reported position with the wall clock and glide the display clock onto it.
+            const expected = root.serverPosNs + (Date.now() - root.serverStampMs) * 1000000;
+            let nextPos = root.displayPosNs + frameTime * 1000000000;
+            const err = expected - nextPos;
+            if (Math.abs(err) > 400000000) {
+                nextPos = expected;
+            } else {
+                nextPos += err * Math.min(1, frameTime * 3.0);
+            }
             root.displayPosNs = (root.lengthNs > 0) ? Math.min(root.lengthNs, nextPos) : nextPos;
             const idx = root.computeActiveLineIndex(root.displayPosNs);
             if (idx !== root.activeLineIndex) {
