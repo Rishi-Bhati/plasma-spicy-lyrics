@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0
+      http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="players" type="String">
+      <default></default>
+    </entry>
+    <entry name="profanityFilter" type="String">
+      <default>none</default>
+    </entry>
+    <entry name="maxPanelWidth" type="Int">
+      <default>380</default>
+    </entry>
+    <entry name="panelFontSize" type="Int">
+      <default>13</default>
+    </entry>
+    <entry name="showAlbumArtInPanel" type="Bool">
+      <default>true</default>
+    </entry>
+    <entry name="showAmbientGlow" type="Bool">
+      <default>true</default>
+    </entry>
+    <entry name="hideWhenIdle" type="Bool">
+      <default>false</default>
+    </entry>
+    <entry name="clickOpensPopup" type="Bool">
+      <default>true</default>
+    </entry>
+  </group>
+</kcfg>

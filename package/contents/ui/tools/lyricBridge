@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""WebSocket bridge streaming deduplicated JSON ticks from waybar-lyric to Plasma 6."""
+
+import asyncio
+import json
+import os
+import shutil
+import signal
+import sys
+import websockets
+
+WAYBAR_LYRIC = shutil.which("waybar-lyric") or os.path.expanduser("~/.local/bin/waybar-lyric")
+
+
+def build_command(players_csv: str, profanity: str) -> list[str]:
+    cmd = [WAYBAR_LYRIC, "-q", "-d", "-T", "-u", "100ms"]
+    for player in (p.strip() for p in players_csv.split(",") if p.strip()):
+        cmd.extend(["-p", player])
+    if profanity in ("partial", "full"):
+        cmd.extend(["-f", profanity])
+    return cmd
+
+
+async def run_bridge(ws_url: str, players_csv: str, profanity: str) -> None:
+    cmd = build_command(players_csv, profanity)
+    last_lines_key = None
+    proc = None
+
+    async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as ws:
+        await ws.send(json.dumps({"type": "pid", "pid": os.getpid()}))
+
+        while True:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    limit=4 * 1024 * 1024,
+                )
+                assert proc.stdout is not None
+
+                while True:
+                    line_bytes = await proc.stdout.readline()
+                    if not line_bytes:
+                        break
+                    raw = line_bytes.decode("utf-8", errors="replace").strip()
+                    if not raw.startswith("{"):
+                        continue
+                    try:
+                        payload = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+
+                    payload.pop("tooltip", None)
+                    lines = payload.get("lines")
+                    if isinstance(lines, list):
+                        first_t = lines[0].get("time", -1) if lines else -1
+                        lines_key = (payload.get("id", ""), len(lines), first_t)
+                        if lines_key == last_lines_key:
+                            payload.pop("lines", None)
+                        else:
+                            last_lines_key = lines_key
+                    elif payload.get("alt", "") == "":
+                        last_lines_key = None
+
+                    payload["type"] = "tick"
+                    await ws.send(json.dumps(payload, separators=(",", ":")))
+
+                await proc.wait()
+            except asyncio.CancelledError:
+                raise
+            except websockets.ConnectionClosed:
+                break
+            except Exception as exc:
+                await ws.send(json.dumps({"type": "error", "message": str(exc)}))
+            finally:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                proc = None
+
+            await asyncio.sleep(2.0)
+
+
+def main() -> None:
+    if len(sys.argv) < 2:
+        print(f"Usage: {os.path.basename(sys.argv[0])} <ws-url> [players_csv] [profanity]", file=sys.stderr)
+        sys.exit(1)
+
+    ws_url = sys.argv[1]
+    players_csv = sys.argv[2] if len(sys.argv) > 2 else ""
+    profanity = sys.argv[3] if len(sys.argv) > 3 else "none"
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    task = asyncio.ensure_future(run_bridge(ws_url, players_csv, profanity), loop=loop)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, task.cancel)
+
+    try:
+        loop.run_until_complete(task)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        loop.close()
+
+
+if __name__ == "__main__":
+    main()
