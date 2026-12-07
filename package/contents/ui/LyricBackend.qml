@@ -212,10 +212,8 @@ Item {
 
             const pos = Number(info.position || 0);
             root.serverPosNs = pos;
-            if (trackChanged || root.status !== "Playing" || Math.abs(root.displayPosNs - pos) > 220000000) {
+            if (trackChanged || root.status !== "Playing" || Math.abs(root.displayPosNs - pos) > 750000000) {
                 root.displayPosNs = pos;
-            } else {
-                root.displayPosNs += (pos - root.displayPosNs) * 0.25;
             }
         }
 
@@ -288,7 +286,10 @@ Item {
     FrameAnimation {
         running: root.isPlaying && root.animationNeeded
         onTriggered: {
-            const nextPos = root.displayPosNs + frameTime * 1000000000;
+            // Smooth monotonic PLL sync: gently adjust playback rate to stay locked to serverPosNs without jumps
+            const driftSec = (root.serverPosNs - root.displayPosNs) / 1000000000;
+            const rate = Math.max(0.85, Math.min(1.20, 1.0 + driftSec * 0.75));
+            const nextPos = root.displayPosNs + frameTime * rate * 1000000000;
             root.displayPosNs = (root.lengthNs > 0) ? Math.min(root.lengthNs, nextPos) : nextPos;
             const idx = root.computeActiveLineIndex(root.displayPosNs);
             if (idx !== root.activeLineIndex) {

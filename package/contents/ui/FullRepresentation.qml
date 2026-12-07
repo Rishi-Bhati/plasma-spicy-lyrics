@@ -14,10 +14,11 @@ Item {
 
     property bool autoFollow: true
 
-    Layout.preferredWidth: 440
-    Layout.preferredHeight: 580
-    Layout.minimumWidth: 340
-    Layout.minimumHeight: 420
+    // Compact concert popup sizing
+    Layout.preferredWidth: 340
+    Layout.preferredHeight: 410
+    Layout.minimumWidth: 280
+    Layout.minimumHeight: 320
 
     readonly property bool inInterlude: {
         if (backend.alt === "music") {
@@ -40,7 +41,7 @@ Item {
     }
 
     Connections {
-        target: backend
+        target: root.backend
         function onActiveLineIndexChanged() {
             root.scrollToActive();
         }
@@ -60,15 +61,13 @@ Item {
         }
     }
 
-    // Dynamic Spicy Lyrics glass canvas
     Rectangle {
         id: backdrop
         anchors.fill: parent
-        radius: 14
+        radius: 12
         clip: true
         color: "#0b0d12"
 
-        // Blurred album art background
         Image {
             id: bgCover
             anchors.fill: parent
@@ -84,30 +83,28 @@ Item {
             visible: backend.coverUrl !== ""
             blurEnabled: true
             blur: 1.0
-            blurMax: 64
+            blurMax: 56
             saturation: 0.45
-            brightness: -0.25
+            brightness: -0.28
             opacity: 0.85
         }
 
-        // Ambient radial accent glow + contrast scrim
         Rectangle {
             anchors.fill: parent
             gradient: Gradient {
                 GradientStop { position: 0.0; color: Qt.rgba(root.dominantColor.r * 0.45, root.dominantColor.g * 0.45, root.dominantColor.b * 0.45, 0.68) }
-                GradientStop { position: 0.55; color: Qt.rgba(0.05, 0.06, 0.09, 0.80) }
+                GradientStop { position: 0.55; color: Qt.rgba(0.05, 0.06, 0.09, 0.82) }
                 GradientStop { position: 1.0; color: Qt.rgba(0.03, 0.04, 0.06, 0.94) }
             }
         }
 
-        // Subtle animated top ambient bloom
         Rectangle {
             width: parent.width * 0.9
-            height: 220
+            height: 150
             anchors.horizontalCenter: parent.horizontalCenter
             anchors.top: parent.top
-            anchors.topMargin: -110
-            radius: 110
+            anchors.topMargin: -75
+            radius: 75
             color: root.accentColor
             opacity: backend.isPlaying ? 0.14 : 0.06
             Behavior on opacity { NumberAnimation { duration: 400 } }
@@ -115,17 +112,17 @@ Item {
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: 18
-            spacing: 14
+            anchors.margins: 12
+            spacing: 10
 
-            // Header: Album Art + Track Info + Sync Badge
+            // Compact Header
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 14
+                spacing: 10
 
                 Item {
-                    Layout.preferredWidth: 56
-                    Layout.preferredHeight: 56
+                    Layout.preferredWidth: 42
+                    Layout.preferredHeight: 42
 
                     Image {
                         id: headerArt
@@ -139,7 +136,7 @@ Item {
                     Rectangle {
                         id: headerArtMask
                         anchors.fill: parent
-                        radius: 10
+                        radius: 8
                         visible: false
                         layer.enabled: true
                     }
@@ -152,19 +149,19 @@ Item {
                         maskSource: headerArtMask
                         shadowEnabled: true
                         shadowColor: Qt.rgba(0, 0, 0, 0.55)
-                        shadowBlur: 0.6
-                        shadowVerticalOffset: 4
+                        shadowBlur: 0.5
+                        shadowVerticalOffset: 3
                     }
 
                     Rectangle {
                         anchors.fill: parent
-                        radius: 10
+                        radius: 8
                         visible: backend.coverUrl === ""
                         color: Qt.rgba(1, 1, 1, 0.08)
                         Kirigami.Icon {
                             anchors.centerIn: parent
-                            width: 28
-                            height: 28
+                            width: 22
+                            height: 22
                             source: "folder-music-symbolic"
                             color: Qt.rgba(1, 1, 1, 0.65)
                         }
@@ -173,91 +170,59 @@ Item {
 
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 3
+                    spacing: 2
 
                     Text {
                         Layout.fillWidth: true
                         text: backend.title !== "" ? backend.title : i18n("No active music")
                         color: "#ffffff"
-                        font.pixelSize: 16
+                        font.pixelSize: 14
                         font.weight: Font.Bold
                         elide: Text.ElideRight
-                        renderType: Text.NativeRendering
                     }
 
                     Text {
                         Layout.fillWidth: true
                         visible: backend.artistsDisplay !== ""
-                        text: backend.artistsDisplay + (backend.album !== "" ? "  •  " + backend.album : "")
+                        text: backend.artistsDisplay
                         color: Qt.rgba(1, 1, 1, 0.68)
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                         elide: Text.ElideRight
-                        renderType: Text.NativeRendering
                     }
+                }
 
-                    RowLayout {
-                        spacing: 6
-                        Layout.topMargin: 2
+                Rectangle {
+                    radius: 5
+                    color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.22)
+                    border.width: 1
+                    border.color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.45)
+                    implicitWidth: badgeText.implicitWidth + 10
+                    implicitHeight: badgeText.implicitHeight + 5
 
-                        Rectangle {
-                            radius: 6
-                            color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.22)
-                            border.width: 1
-                            border.color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.45)
-                            implicitWidth: badgeText.implicitWidth + 14
-                            implicitHeight: badgeText.implicitHeight + 6
-
-                            Text {
-                                id: badgeText
-                                anchors.centerIn: parent
-                                font.pixelSize: 10
-                                font.weight: Font.Bold
-                                font.letterSpacing: 0.7
-                                color: Qt.lighter(root.accentColor, 1.35)
-                                text: {
-                                    if (!backend.hasTrack) return "IDLE";
-                                    if (backend.alt === "getting") return "FETCHING";
-                                    if (backend.alt === "no_lyric") return "NO LYRICS";
-                                    return backend.hasWordSync ? "WORD SYNC" : "LINE SYNC";
-                                }
-                            }
-                        }
-
-                        // Interlude breathing indicator
-                        Row {
-                            visible: root.inInterlude && backend.isPlaying
-                            spacing: 4
-                            Layout.leftMargin: 4
-                            Repeater {
-                                model: 3
-                                Rectangle {
-                                    required property int index
-                                    width: 5
-                                    height: 5
-                                    radius: 2.5
-                                    color: root.accentColor
-                                    SequentialAnimation on opacity {
-                                        running: root.inInterlude && backend.isPlaying
-                                        loops: Animation.Infinite
-                                        PauseAnimation { duration: index * 180 }
-                                        NumberAnimation { from: 0.25; to: 1.0; duration: 480 }
-                                        NumberAnimation { from: 1.0; to: 0.25; duration: 480 }
-                                    }
-                                }
-                            }
+                    Text {
+                        id: badgeText
+                        anchors.centerIn: parent
+                        font.pixelSize: 9
+                        font.weight: Font.Bold
+                        font.letterSpacing: 0.6
+                        color: Qt.lighter(root.accentColor, 1.35)
+                        text: {
+                            if (!backend.hasTrack) return "IDLE";
+                            if (backend.alt === "getting") return "SYNCING";
+                            if (backend.alt === "no_lyric") return "NO LYRICS";
+                            return backend.hasWordSync ? "WORD SYNC" : "LINE SYNC";
                         }
                     }
                 }
             }
 
-            // Subtle divider
             Rectangle {
                 Layout.fillWidth: true
                 height: 1
                 color: Qt.rgba(1, 1, 1, 0.08)
             }
 
-            // Synced Lyrics Canvas
+            // Synced Lyrics List
             Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
@@ -266,16 +231,16 @@ Item {
                     id: lyricsList
                     anchors.fill: parent
                     clip: true
-                    spacing: 14
+                    spacing: 10
                     model: backend.lines
                     boundsBehavior: Flickable.StopAtBounds
                     highlightRangeMode: root.autoFollow ? ListView.StrictlyEnforceRange : ListView.NoHighlightRange
-                    preferredHighlightBegin: height * 0.30
-                    preferredHighlightEnd: height * 0.42
-                    highlightMoveDuration: 420
+                    preferredHighlightBegin: height * 0.28
+                    preferredHighlightEnd: height * 0.40
+                    highlightMoveDuration: 360
                     highlightMoveVelocity: -1
 
-                    topMargin: 28
+                    topMargin: 16
                     bottomMargin: height * 0.45
 
                     onMovementStarted: {
@@ -304,35 +269,35 @@ Item {
                         readonly property real targetScale: isActive ? 1.0 : 0.95
 
                         width: lyricsList.width
-                        height: lineContent.contentHeight + 12
+                        height: lineContent.contentHeight + 10
 
                         opacity: targetOpacity
                         scale: targetScale
                         transformOrigin: Item.Left
 
-                        Behavior on opacity { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
-                        Behavior on scale { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+                        Behavior on scale { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
                         Rectangle {
                             anchors.fill: parent
-                            anchors.leftMargin: -6
-                            anchors.rightMargin: -6
-                            radius: 8
+                            anchors.leftMargin: -4
+                            anchors.rightMargin: -4
+                            radius: 6
                             color: Qt.rgba(1, 1, 1, lineMouse.containsMouse ? 0.07 : 0.0)
-                            Behavior on color { ColorAnimation { duration: 140 } }
+                            Behavior on color { ColorAnimation { duration: 120 } }
                         }
 
                         SpicyWordLine {
                             id: lineContent
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 8
-                            maxWidth: parent.width - 8
+                            width: parent.width - 4
+                            maxWidth: parent.width - 4
                             tokens: lineDelegate.modelData.tokens
                             displayPosNs: backend.displayPosNs
                             lineActive: lineDelegate.isActive
                             isPastLine: lineDelegate.isPast
                             singleLine: false
-                            fontSize: lineDelegate.isActive ? 20 : 18
+                            fontSize: lineDelegate.isActive ? 15 : 14
                             fontWeight: Font.Bold
                             baseColor: Qt.rgba(1, 1, 1, 0.34)
                             litColor: "#ffffff"
@@ -353,17 +318,16 @@ Item {
                     }
                 }
 
-                // Empty / Loading / No-Lyrics Placeholder
                 ColumnLayout {
                     anchors.centerIn: parent
                     visible: backend.lines.length === 0
-                    spacing: 10
+                    spacing: 8
                     width: parent.width * 0.8
 
                     Kirigami.Icon {
                         Layout.alignment: Qt.AlignHCenter
-                        width: 44
-                        height: 44
+                        width: 34
+                        height: 34
                         source: "lyrics"
                         color: Qt.rgba(1, 1, 1, 0.45)
                     }
@@ -374,7 +338,7 @@ Item {
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
                         color: Qt.rgba(1, 1, 1, 0.72)
-                        font.pixelSize: 15
+                        font.pixelSize: 13
                         font.weight: Font.DemiBold
                         text: {
                             if (!backend.hasTrack) return i18n("Play a song to see synced lyrics");
@@ -384,15 +348,14 @@ Item {
                     }
                 }
 
-                // Floating "Resume Sync" pill when user scrolls manually
                 Rectangle {
                     visible: !root.autoFollow && backend.lines.length > 0
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 10
-                    radius: 14
-                    implicitWidth: resumeLabel.implicitWidth + 24
-                    implicitHeight: resumeLabel.implicitHeight + 12
+                    anchors.bottomMargin: 8
+                    radius: 12
+                    implicitWidth: resumeLabel.implicitWidth + 20
+                    implicitHeight: resumeLabel.implicitHeight + 10
                     color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.90)
 
                     Text {
@@ -400,7 +363,7 @@ Item {
                         anchors.centerIn: parent
                         text: i18n("Resume Sync")
                         color: "#091014"
-                        font.pixelSize: 12
+                        font.pixelSize: 11
                         font.weight: Font.Bold
                     }
 
@@ -415,16 +378,15 @@ Item {
                 }
             }
 
-            // Footer: Interactive Progress Bar & Transport Controls
+            // Compact Seek Bar & Transport Controls
             ColumnLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 4
 
-                // Clickable seek bar
                 Item {
                     id: seekBar
                     Layout.fillWidth: true
-                    height: 18
+                    height: 14
 
                     readonly property real ratio: backend.lengthNs > 0
                         ? Math.max(0, Math.min(1, backend.displayPosNs / backend.lengthNs))
@@ -433,7 +395,7 @@ Item {
                     Rectangle {
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width
-                        height: seekMouse.containsMouse ? 6 : 4
+                        height: seekMouse.containsMouse ? 5 : 3
                         radius: height / 2
                         color: Qt.rgba(1, 1, 1, 0.16)
                         Behavior on height { NumberAnimation { duration: 120 } }
@@ -448,9 +410,9 @@ Item {
 
                     Rectangle {
                         visible: seekMouse.containsMouse && backend.lengthNs > 0
-                        width: 12
-                        height: 12
-                        radius: 6
+                        width: 10
+                        height: 10
+                        radius: 5
                         color: "#ffffff"
                         anchors.verticalCenter: parent.verticalCenter
                         x: Math.max(0, Math.min(parent.width - width, parent.width * seekBar.ratio - width / 2))
@@ -469,32 +431,31 @@ Item {
                     }
                 }
 
-                // Timestamps + Transport buttons
                 Item {
                     Layout.fillWidth: true
-                    height: 36
+                    height: 30
 
                     Text {
                         anchors.left: parent.left
                         anchors.verticalCenter: parent.verticalCenter
                         color: Qt.rgba(1, 1, 1, 0.58)
-                        font.pixelSize: 11
+                        font.pixelSize: 10
                         font.family: "monospace"
                         text: backend.formatTimeNs(backend.displayPosNs)
                     }
 
                     Row {
                         anchors.centerIn: parent
-                        spacing: 18
+                        spacing: 14
 
                         Item {
-                            width: 32
-                            height: 32
+                            width: 26
+                            height: 26
                             anchors.verticalCenter: parent.verticalCenter
                             Kirigami.Icon {
                                 anchors.centerIn: parent
-                                width: 20
-                                height: 20
+                                width: 17
+                                height: 17
                                 source: "media-skip-backward"
                                 color: prevMouse.containsMouse ? "#ffffff" : Qt.rgba(1, 1, 1, 0.78)
                             }
@@ -508,16 +469,16 @@ Item {
                         }
 
                         Rectangle {
-                            width: 36
-                            height: 36
-                            radius: 18
+                            width: 30
+                            height: 30
+                            radius: 15
                             color: playMouse.containsMouse ? Qt.lighter(root.accentColor, 1.15) : root.accentColor
                             Behavior on color { ColorAnimation { duration: 120 } }
 
                             Kirigami.Icon {
                                 anchors.centerIn: parent
-                                width: 20
-                                height: 20
+                                width: 17
+                                height: 17
                                 source: backend.isPlaying ? "media-playback-pause" : "media-playback-start"
                                 color: "#091014"
                             }
@@ -532,13 +493,13 @@ Item {
                         }
 
                         Item {
-                            width: 32
-                            height: 32
+                            width: 26
+                            height: 26
                             anchors.verticalCenter: parent.verticalCenter
                             Kirigami.Icon {
                                 anchors.centerIn: parent
-                                width: 20
-                                height: 20
+                                width: 17
+                                height: 17
                                 source: "media-skip-forward"
                                 color: nextMouse.containsMouse ? "#ffffff" : Qt.rgba(1, 1, 1, 0.78)
                             }
@@ -556,7 +517,7 @@ Item {
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         color: Qt.rgba(1, 1, 1, 0.58)
-                        font.pixelSize: 11
+                        font.pixelSize: 10
                         font.family: "monospace"
                         text: backend.formatTimeNs(backend.lengthNs)
                     }

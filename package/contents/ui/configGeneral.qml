@@ -9,12 +9,9 @@ KCM.SimpleKCM {
 
     property alias cfg_players: playersField.text
     property string cfg_profanityFilter
-    property alias cfg_maxPanelWidth: maxPanelWidthSpin.value
+    property alias cfg_panelWidth: panelWidthSpin.value
     property alias cfg_panelFontSize: panelFontSizeSpin.value
-    property alias cfg_showAlbumArtInPanel: showAlbumArtCheck.checked
-    property alias cfg_showAmbientGlow: showAmbientGlowCheck.checked
     property alias cfg_hideWhenIdle: hideWhenIdleCheck.checked
-    property alias cfg_clickOpensPopup: clickOpensPopupCheck.checked
 
     Kirigami.FormLayout {
         Layout.fillWidth: true
@@ -41,9 +38,9 @@ KCM.SimpleKCM {
         }
 
         SpinBox {
-            id: maxPanelWidthSpin
-            Kirigami.FormData.label: i18n("Max taskbar width (px):")
-            from: 180
+            id: panelWidthSpin
+            Kirigami.FormData.label: i18n("Fixed taskbar width (px):")
+            from: 160
             to: 900
             stepSize: 20
         }
@@ -56,25 +53,9 @@ KCM.SimpleKCM {
         }
 
         CheckBox {
-            id: showAlbumArtCheck
-            Kirigami.FormData.label: i18n("Taskbar appearance:")
-            text: i18n("Show album art thumbnail")
-        }
-
-        CheckBox {
-            id: showAmbientGlowCheck
-            text: i18n("Show album-tinted ambient pill")
-        }
-
-        CheckBox {
             id: hideWhenIdleCheck
+            Kirigami.FormData.label: i18n("Behavior:")
             text: i18n("Hide taskbar widget when no player is active")
-        }
-
-        CheckBox {
-            id: clickOpensPopupCheck
-            Kirigami.FormData.label: i18n("Interaction:")
-            text: i18n("Left-click opens synced lyrics popup (album art / middle-click toggles play-pause)")
         }
     }
 }

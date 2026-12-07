@@ -65,6 +65,17 @@ Item {
                 return;
             }
         }
+        // If between words on the active line, anchor to the last lit word
+        for (let j = children.length - 1; j >= 0; j--) {
+            const c = children[j];
+            if (c && c.progress !== undefined && c.progress > 0) {
+                root.activeWordX = c.x;
+                root.activeWordWidth = c.width;
+                return;
+            }
+        }
+        root.activeWordX = 0;
+        root.activeWordWidth = 0;
     }
 
     onDisplayPosNsChanged: updateActiveBounds()
@@ -84,30 +95,30 @@ Item {
             width: baseLabel.implicitWidth + (modelData.hasSpaceAfter ? sharedSpaceMetric.implicitWidth : 0)
             height: baseLabel.implicitHeight
 
-            y: isSingingNow ? -1.8 : 0
-            scale: isSingingNow ? 1.05 : 1.0
+            y: isSingingNow ? (root.singleLine ? -0.8 : -1.5) : 0
+            scale: isSingingNow ? (root.singleLine ? 1.035 : 1.05) : 1.0
             transformOrigin: Item.Center
 
             Behavior on y {
-                NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
             }
             Behavior on scale {
-                NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
             }
 
+            // Use Qt SDF text rendering (default) so subpixel sweep/scale/pan stay silky-smooth
             Text {
                 id: baseLabel
                 text: wordItem.modelData.text
                 font.pixelSize: root.fontSize
                 font.weight: root.fontWeight
                 color: root.baseColor
-                renderType: Text.NativeRendering
             }
 
             Item {
                 id: sweepClip
                 clip: true
-                width: Math.round(baseLabel.implicitWidth * wordItem.progress)
+                width: baseLabel.implicitWidth * wordItem.progress
                 height: baseLabel.implicitHeight
 
                 Text {
@@ -116,24 +127,24 @@ Item {
                     font.pixelSize: root.fontSize
                     font.weight: root.fontWeight
                     color: wordItem.isSingingNow
-                        ? Qt.tint(root.litColor, Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.22))
+                        ? Qt.tint(root.litColor, Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.20))
                         : root.litColor
-                    renderType: Text.NativeRendering
                 }
             }
 
-            // Lazy GPU glow only on the currently singing word
-            Loader {
-                active: root.enableGlow && wordItem.isSingingNow
+            // Soft aura only in popup (not taskbar), fading via opacity with no mid-word Loader churn
+            MultiEffect {
+                visible: root.enableGlow && root.lineActive && !root.singleLine
                 anchors.fill: sweepClip
-                sourceComponent: MultiEffect {
-                    source: sweepClip
-                    opacity: 0.85
-                    shadowEnabled: true
-                    shadowColor: root.accentColor
-                    shadowBlur: 0.85
-                    shadowHorizontalOffset: 0
-                    shadowVerticalOffset: 0
+                source: sweepClip
+                opacity: wordItem.isSingingNow ? 0.72 : 0.0
+                shadowEnabled: true
+                shadowColor: root.accentColor
+                shadowBlur: 0.8
+                shadowHorizontalOffset: 0
+                shadowVerticalOffset: 0
+                Behavior on opacity {
+                    NumberAnimation { duration: 180 }
                 }
             }
         }

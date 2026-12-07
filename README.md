@@ -6,16 +6,16 @@ A KDE Plasma 6 taskbar widget and concert-view popup for real-time word-by-word 
 
 - **Word-by-word karaoke sweep** at 60 FPS using `FrameAnimation` interpolation between MPRIS/lyric ticks.
 - **Kinetic word lift & album-colored glow** on the currently singing word (`Kirigami.ImageColors` + `MultiEffect`).
-- **Taskbar pill (`CompactRepresentation`)**:
-  - Album-tinted translucent pill with subtle bottom track-progress indicator.
+- **Taskbar display (`CompactRepresentation`)**:
+  - Fixed-width borderless lyrics directly on your KDE panel (no jumping layout or bulky pill).
   - Auto-panning single-line lyrics that keep the active word centered even on narrow panels.
   - Breathing interlude dots during instrumental sections.
-  - Click album art (or middle-click anywhere) to toggle play/pause; click lyric text to open the full popup.
+  - Click anywhere on the lyrics to open the compact popup; middle-click to toggle play/pause.
 - **Concert view popup (`FullRepresentation`)**:
-  - Blurred album-art glass backdrop.
+  - Compact blurred album-art glass backdrop (`340×410`).
   - Smooth auto-scrolling synced lyric sheet with clickable lines to seek directly (`waybar-lyric position --lyric`).
   - Interactive seek bar and transport controls (`Previous`, `Play/Pause`, `Next`).
-- **Configurable**: Player priority (`-p`), profanity filter (`none` / `partial` / `full`), max taskbar width, font size, album art/glow toggles, and auto-hide when idle.
+- **Configurable**: Player priority (`-p`), profanity filter (`none` / `partial` / `full`), fixed taskbar width, font size, and auto-hide when idle.
 
 ## Requirements
 
