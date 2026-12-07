@@ -319,7 +319,7 @@ Item {
                             readonly property real targetOpacity: isActive
                                 ? 1.0
                                 : (isPast ? 0.34 : (dist === 1 ? 0.60 : (dist === 2 ? 0.40 : 0.26)))
-                            readonly property real targetScale: isActive ? 1.0 : 0.94
+                            readonly property real targetScale: isActive ? 1.0 : 0.9
 
                             width: lyricsList.width
                             height: lineContent.contentHeight + 10
@@ -351,12 +351,15 @@ Item {
                                 isPastLine: lineDelegate.isPast
                                 singleLine: false
                                 fontFamily: "Noto Sans"
-                                fontSize: lineDelegate.isActive ? 17 : 15
+                                fontSize: 17
                                 fontWeight: Font.Bold
                                 baseColor: Qt.rgba(1, 1, 1, 0.34)
                                 litColor: "#ffffff"
                                 accentColor: root.accentColor
                                 enableGlow: lineDelegate.isActive
+                                glowStrength: 1.0
+                                sungGlow: 0.22
+                                glowRadius: 12
                             }
 
                             MouseArea {

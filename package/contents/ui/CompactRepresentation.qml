@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Effects
 import org.kde.kirigami as Kirigami
 import org.kde.plasma.plasmoid
 
@@ -122,18 +121,10 @@ Item {
                     litColor: "#ffffff"
                     accentColor: "#ffffff"
                     enableGlow: true
-                }
-
-                // Soft white glow around the active taskbar lyrics
-                MultiEffect {
-                    anchors.fill: wordLine
-                    source: wordLine
-                    opacity: backend.isPlaying ? 0.65 : 0.20
-                    shadowEnabled: true
-                    shadowColor: "#ffffff"
-                    shadowBlur: 0.85
-                    shadowHorizontalOffset: 0
-                    shadowVerticalOffset: 0
+                    glowStrength: 0.9
+                    sungGlow: 0.32
+                    glowRadius: 8
+                    motion: 0.85
                 }
             }
 

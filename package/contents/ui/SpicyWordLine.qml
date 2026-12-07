@@ -1,6 +1,14 @@
 import QtQuick
 import QtQuick.Effects
 
+// Karaoke lyric line in the spirit of Beautiful Lyrics:
+//  - every word is split into letters positioned from real font advances (kerning preserved)
+//  - a soft white sweep lights the letters one by one (eased, no hard clip edge)
+//  - each letter lifts / swells on its own smooth curve and settles gracefully, so the
+//    motion travels through the word as a wave instead of the whole word popping
+//  - scale is applied per letter around its baseline, so nothing grows into its neighbours
+//  - one aligned blur halo per glowing word (no offset ghost copies)
+// All motion is a pure function of displayPosNs: no Behaviors, no timers, no snapping.
 Item {
     id: root
 
@@ -18,163 +26,273 @@ Item {
     property real maxWidth: 380
     property bool enableGlow: true
 
+    // Look & feel
+    property real glowStrength: 0.95 // halo opacity at the peak of a word
+    property real sungGlow: 0.30     // halo kept on words that have been sung
+    property int glowRadius: 10      // blur radius of the halo in px
+    property real motion: 1.0        // multiplier for lift / swell amplitude
+
+    // Motion tuning (font-relative where it matters)
+    readonly property real sweepEdge: 1.6    // softness of the light front, in letters
+    readonly property real waveWidth: 2.4     // how many letters move together
+    readonly property real restLift: 0.035    // em a sung letter stays raised
+    readonly property real peakLift: 0.13     // em of extra float while singing
+    readonly property real peakScale: 0.08    // extra scale at the top of the swell
+    readonly property double minWaveNs: 420000000
+    readonly property double glowAttackNs: 140000000
+    readonly property double glowReleaseNs: 700000000
+
     property real activeWordX: 0
     property real activeWordWidth: 0
     readonly property real contentWidth: singleLine ? singleRow.implicitWidth : multiFlow.implicitWidth
     readonly property real contentHeight: singleLine ? singleRow.implicitHeight : multiFlow.implicitHeight
 
+    // Time as seen by the words. Constant for inactive lines so they cost nothing per frame.
+    readonly property double pos: lineActive ? displayPosNs : (isPastLine ? 1e18 : -1e18)
+
+    readonly property int activeIndex: {
+        if (!lineActive || !tokens) {
+            return -1;
+        }
+        let idx = -1;
+        for (let i = 0; i < tokens.length; i++) {
+            if (Number(tokens[i].startNs || 0) <= displayPosNs) {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        return idx;
+    }
+
+    readonly property var words: buildWords(tokens, fm.height, fm.font.pixelSize, fm.font.weight, fm.font.family)
+
     implicitWidth: contentWidth
     implicitHeight: contentHeight
 
-    Text {
-        id: sharedSpaceMetric
-        visible: false
-        text: " "
+    FontMetrics {
+        id: fm
         font.family: root.fontFamily
         font.pixelSize: root.fontSize
         font.weight: root.fontWeight
     }
 
-    function wordProgress(token) {
-        if (root.isPastLine) {
-            return 1.0;
+    // ---- math helpers -------------------------------------------------------
+    function clamp01(x) {
+        return x <= 0 ? 0 : (x >= 1 ? 1 : x);
+    }
+    function smooth(x) {
+        const t = clamp01(x);
+        return t * t * (3 - 2 * t);
+    }
+    function sinOut(x) {
+        return Math.sin(clamp01(x) * Math.PI * 0.5);
+    }
+    // Soft swell: 0 -> 1 (at ~0.4) -> 0, zero slope at both ends (spring-like settle)
+    function swell(a) {
+        if (a <= 0 || a >= 1) {
+            return 0;
         }
-        if (!root.lineActive) {
-            return 0.0;
+        const s = Math.sin(Math.PI * a);
+        return s * s * Math.exp(-2 * a) * 2.4606;
+    }
+    function mixColor(a, b, t) {
+        return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
+    }
+
+    // Scripts that need shaping (combining marks, RTL, Indic, Thai, emoji, ...) stay whole.
+    readonly property var complexScript: /[̀-ͯ҃-҉֑-ࣿऀ-෿฀-࿿က-႟ᄀ-ᇿក-៿᪰-᫿᷀-᷿‌‍⃐-⃿︀-️︠-︯\uD800-\uDFFF]/
+
+    function buildWords(toks, metricsHeight) {
+        const out = [];
+        if (!toks) {
+            return out;
         }
-        const s = Number(token.startNs || 0);
-        const e = Number(token.endNs || s + 1);
-        if (root.displayPosNs <= s) {
-            return 0.0;
+        const spaceW = fm.advanceWidth(" ");
+        for (let i = 0; i < toks.length; i++) {
+            const tk = toks[i];
+            const text = String(tk.text || "");
+            const textW = fm.advanceWidth(text);
+            const split = text.length > 0 && !root.complexScript.test(text);
+            const units = [];
+            if (split) {
+                let prev = 0;
+                for (let c = 0; c < text.length; c++) {
+                    const next = fm.advanceWidth(text.substring(0, c + 1));
+                    units.push({ ch: text.charAt(c), x: prev, w: Math.max(0, next - prev) });
+                    prev = next;
+                }
+            } else {
+                units.push({ ch: text, x: 0, w: textW });
+            }
+            const startNs = Number(tk.startNs || 0);
+            out.push({
+                text: text,
+                startNs: startNs,
+                endNs: Math.max(startNs + 1, Number(tk.endNs || startNs + 1)),
+                split: split,
+                n: units.length,
+                units: units,
+                whole: [{ ch: text, x: 0, w: textW }],
+                textW: textW,
+                width: textW + (tk.hasSpaceAfter ? spaceW : 0),
+                height: metricsHeight
+            });
         }
-        if (root.displayPosNs >= e) {
-            return 1.0;
-        }
-        return (root.displayPosNs - s) / Math.max(1, e - s);
+        return out;
+    }
+
+    function container() {
+        return singleLine ? singleRepeater : flowRepeater;
     }
 
     function updateActiveBounds() {
-        const container = singleLine ? singleRow : multiFlow;
-        if (!root.lineActive || !container) {
+        const rep = container();
+        if (!rep || rep.count === 0) {
             return;
         }
-        const children = container.children;
-        for (let i = 0; i < children.length; i++) {
-            const child = children[i];
-            if (child && child.isSingingNow === true) {
-                root.activeWordX = child.x;
-                root.activeWordWidth = child.width;
-                return;
-            }
+        const idx = Math.max(0, Math.min(rep.count - 1, activeIndex));
+        const item = rep.itemAt(idx);
+        if (item) {
+            root.activeWordX = item.x;
+            root.activeWordWidth = item.width;
         }
-        for (let j = children.length - 1; j >= 0; j--) {
-            const c = children[j];
-            if (c && c.progress !== undefined && c.progress > 0) {
-                root.activeWordX = c.x;
-                root.activeWordWidth = c.width;
-                return;
-            }
-        }
-        root.activeWordX = 0;
-        root.activeWordWidth = 0;
     }
 
-    onDisplayPosNsChanged: updateActiveBounds()
-    onTokensChanged: Qt.callLater(updateActiveBounds)
+    onActiveIndexChanged: updateActiveBounds()
+    onWordsChanged: Qt.callLater(updateActiveBounds)
 
     Component {
         id: wordDelegate
 
         Item {
-            id: wordItem
+            id: word
             required property var modelData
             required property int index
 
-            readonly property real progress: root.wordProgress(modelData)
-            readonly property bool isSingingNow: root.lineActive && progress > 0.001 && progress < 0.999
-            readonly property bool isLit: progress >= 0.999
+            readonly property var d: modelData
+            readonly property bool animated: root.lineActive
+            readonly property double dur: d.endNs - d.startNs
+            readonly property double waveDur: Math.max(dur, root.minWaveNs + d.n * 35000000)
+            readonly property double settleNs: Math.max(waveDur, dur + root.glowReleaseNs)
+            // Time since the word started, clamped so finished / future words stop changing.
+            readonly property double t: Math.max(-1, Math.min(root.pos - d.startNs, settleNs + 1))
 
-            width: baseLabel.implicitWidth + (modelData.hasSpaceAfter ? sharedSpaceMetric.implicitWidth : 0)
-            height: baseLabel.implicitHeight
-
-            // Kinetic lift + pop on active word
-            y: isSingingNow ? (root.singleLine ? -1.8 : -2.8) : 0
-            scale: isSingingNow ? (root.singleLine ? 1.08 : 1.10) : 1.0
-            transformOrigin: Item.Center
-
-            Behavior on y {
-                NumberAnimation { duration: 200; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
-            }
-            Behavior on scale {
-                NumberAnimation { duration: 200; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
-            }
-
-            // Inner soft white halo (lightweight SDF)
-            Text {
-                visible: root.enableGlow && root.lineActive && (wordItem.isSingingNow || wordItem.isLit)
-                text: wordItem.modelData.text
-                font.family: root.fontFamily
-                font.pixelSize: root.fontSize
-                font.weight: root.fontWeight
-                color: "#ffffff"
-                scale: wordItem.isSingingNow ? 1.06 : 1.02
-                opacity: wordItem.isSingingNow ? 0.55 : (wordItem.isLit ? 0.24 : 0.0)
-                Behavior on opacity { NumberAnimation { duration: 150 } }
+            readonly property real progress: root.clamp01(t / dur)
+            readonly property real eased: root.sinOut(progress)
+            // Light front and motion wave, both measured in letters
+            readonly property real sweep: eased * (d.n - 1 + root.sweepEdge)
+            readonly property real wave: root.sinOut(t / waveDur) * (d.n - 1 + root.waveWidth)
+            // Long, held words get a bigger float (Beautiful Lyrics "emphasis")
+            readonly property real amp: root.motion * (0.55 + 0.45 * root.clamp01((dur - 250000000) / 900000000))
+            readonly property real glow: {
+                if (!root.enableGlow || !animated || t <= 0) {
+                    return 0;
+                }
+                const attack = root.smooth(t / root.glowAttackNs);
+                const release = 1 - root.smooth((t - dur) / root.glowReleaseNs);
+                return Math.max(attack * release, root.sungGlow * attack);
             }
 
-            // Outer soft white aura
-            Text {
-                visible: root.enableGlow && root.lineActive && wordItem.isSingingNow
-                text: wordItem.modelData.text
-                font.family: root.fontFamily
-                font.pixelSize: root.fontSize
-                font.weight: root.fontWeight
-                color: "#ffffff"
-                scale: 1.12
-                opacity: wordItem.isSingingNow ? 0.25 : 0.0
-                Behavior on opacity { NumberAnimation { duration: 150 } }
-            }
+            width: d.width
+            height: d.height
 
-            // Unlit base word
-            Text {
-                id: baseLabel
-                text: wordItem.modelData.text
-                font.family: root.fontFamily
-                font.pixelSize: root.fontSize
-                font.weight: root.fontWeight
-                color: root.baseColor
-            }
-
-            // Left-to-right pure white karaoke sweep
-            Item {
-                id: sweepClip
-                clip: true
-                width: baseLabel.implicitWidth * wordItem.progress
-                height: baseLabel.implicitHeight
-
-                Text {
-                    id: litLabel
-                    text: wordItem.modelData.text
-                    font.family: root.fontFamily
-                    font.pixelSize: root.fontSize
-                    font.weight: root.fontWeight
-                    color: root.litColor
+            // Aligned halo: blurred copies of exactly these letters, drawn behind them.
+            // A tight inner bloom gives the bright white edge, a wide one the soft aura.
+            Loader {
+                anchors.fill: letters
+                active: word.glow > 0.004
+                sourceComponent: Item {
+                    MultiEffect {
+                        anchors.fill: parent
+                        source: letters
+                        autoPaddingEnabled: true
+                        blurEnabled: true
+                        blur: 1.0
+                        blurMax: root.glowRadius * 2
+                        opacity: Math.min(1, word.glow * root.glowStrength)
+                    }
+                    MultiEffect {
+                        anchors.fill: parent
+                        source: letters
+                        autoPaddingEnabled: true
+                        blurEnabled: true
+                        blur: 1.0
+                        blurMax: Math.max(3, Math.round(root.glowRadius * 0.5))
+                        opacity: Math.min(1, word.glow * root.glowStrength * 0.85)
+                    }
                 }
             }
 
-            // Radiant white bloom on active word in popup
-            MultiEffect {
-                visible: root.enableGlow && root.lineActive && !root.singleLine
-                anchors.fill: sweepClip
-                source: sweepClip
-                opacity: wordItem.isSingingNow ? 1.0 : (wordItem.isLit ? 0.35 : 0.0)
-                shadowEnabled: true
-                shadowColor: "#ffffff"
-                shadowBlur: 1.0
-                shadowHorizontalOffset: 0
-                shadowVerticalOffset: 0
-                Behavior on opacity {
-                    NumberAnimation { duration: 150 }
+            Item {
+                id: letters
+                width: word.d.textW
+                height: word.height
+
+                Repeater {
+                    model: (word.animated && word.d.split) ? word.d.units : word.d.whole
+
+                    delegate: Item {
+                        id: unit
+                        required property var modelData
+                        required property int index
+
+                        readonly property bool sweepMode: word.animated && !word.d.split
+                        readonly property real lit: word.animated
+                            ? (word.d.split ? root.smooth((word.sweep - index) / root.sweepEdge) : 0)
+                            : (root.isPastLine ? 1 : 0)
+                        readonly property real phase: word.animated
+                            ? root.clamp01((word.wave - index) / root.waveWidth)
+                            : (root.isPastLine ? 1 : 0)
+                        readonly property real bump: root.swell(phase)
+
+                        x: modelData.x
+                        width: modelData.w
+                        height: word.height
+                        y: -root.fontSize * (root.restLift * root.motion * root.smooth(phase) + root.peakLift * word.amp * bump)
+                        scale: 1 + root.peakScale * word.amp * bump
+                        transformOrigin: Item.Bottom
+
+                        Text {
+                            text: unit.modelData.ch
+                            renderType: Text.QtRendering
+                            font.family: root.fontFamily
+                            font.pixelSize: root.fontSize
+                            font.weight: root.fontWeight
+                            color: root.mixColor(root.baseColor, root.litColor, unit.lit)
+                        }
+
+                        // Unsplittable words (complex scripts): soft two-step gradient sweep
+                        Item {
+                            visible: unit.sweepMode && word.progress > 0
+                            clip: true
+                            height: parent.height
+                            width: Math.max(0, word.eased * (unit.width + root.fontSize) - root.fontSize * 0.5)
+                            opacity: 0.55
+                            Text {
+                                text: unit.modelData.ch
+                                renderType: Text.QtRendering
+                                font.family: root.fontFamily
+                                font.pixelSize: root.fontSize
+                                font.weight: root.fontWeight
+                                color: root.litColor
+                            }
+                        }
+                        Item {
+                            visible: unit.sweepMode && word.progress > 0
+                            clip: true
+                            height: parent.height
+                            width: Math.max(0, word.eased * (unit.width + root.fontSize) - root.fontSize)
+                            Text {
+                                text: unit.modelData.ch
+                                renderType: Text.QtRendering
+                                font.family: root.fontFamily
+                                font.pixelSize: root.fontSize
+                                font.weight: root.fontWeight
+                                color: root.litColor
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -186,7 +304,8 @@ Item {
         spacing: 0
 
         Repeater {
-            model: root.singleLine ? root.tokens : []
+            id: singleRepeater
+            model: root.singleLine ? root.words : []
             delegate: wordDelegate
         }
     }
@@ -200,7 +319,8 @@ Item {
         flow: Flow.LeftToRight
 
         Repeater {
-            model: !root.singleLine ? root.tokens : []
+            id: flowRepeater
+            model: !root.singleLine ? root.words : []
             delegate: wordDelegate
         }
     }
