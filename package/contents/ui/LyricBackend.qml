@@ -13,6 +13,9 @@ Item {
     readonly property string bridgePath: Qt.resolvedUrl("tools/lyricBridge").toString().replace(/^file:\/\//, "")
 
     property bool connected: false
+    property bool offline: false
+    property bool retrying: false
+    property var activeSocket: null
     property string trackId: ""
     property string title: ""
     property string artist: ""
@@ -197,6 +200,12 @@ Item {
         const trackChanged = (newId !== root.trackId);
         root.trackId = newId;
         root.alt = newAlt;
+        if (newAlt !== "getting") {
+            root.retrying = false;
+        }
+        if (newAlt === "lyric") {
+            root.offline = false;
+        }
         root.percentage = Number(msg.percentage || 0);
         root.fallbackText = String(msg.text || "").replace(/<[^>]+>/g, "");
 
@@ -255,6 +264,15 @@ Item {
     Component.onDestruction: {
         stopping = true;
         stopBridge();
+    }
+
+    function retrySync() {
+        root.retrying = true;
+        if (root.activeSocket && root.activeSocket.status === WebSocket.Open) {
+            root.activeSocket.sendTextMessage(JSON.stringify({ type: "retry" }));
+        } else {
+            root.restartBridge();
+        }
     }
 
     function runPlayerControl(args) {
@@ -336,6 +354,7 @@ Item {
         }
         onClientConnected: function(webSocket) {
             root.connected = true;
+            root.activeSocket = webSocket;
             webSocket.onTextMessageReceived.connect(function(message) {
                 if (!message) {
                     return;
@@ -344,6 +363,8 @@ Item {
                     const obj = JSON.parse(message);
                     if (obj.type === "pid") {
                         root.bridgePid = String(obj.pid || "");
+                    } else if (obj.type === "net") {
+                        root.offline = Boolean(obj.offline);
                     } else if (obj.type === "tick") {
                         root.handleTick(obj);
                     }
@@ -353,6 +374,9 @@ Item {
             webSocket.onStatusChanged.connect(function(status) {
                 if (status === WebSocket.Closed || status === WebSocket.Error) {
                     root.connected = false;
+                    if (root.activeSocket === webSocket) {
+                        root.activeSocket = null;
+                    }
                 }
             });
         }

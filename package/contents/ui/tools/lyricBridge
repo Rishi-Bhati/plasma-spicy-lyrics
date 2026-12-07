@@ -21,15 +21,67 @@ def build_command(players_csv: str, profanity: str) -> list[str]:
     return cmd
 
 
+async def check_online() -> bool:
+    """Quick non-blocking TCP reachability probe for network recovery detection."""
+    for host, port in (("1.1.1.1", 443), ("lrclib.net", 443)):
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port), timeout=2.0
+            )
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            continue
+    return False
+
+
 async def run_bridge(ws_url: str, players_csv: str, profanity: str) -> None:
     cmd = build_command(players_csv, profanity)
     last_lines_key = None
     proc = None
+    retry_event = asyncio.Event()
+    ws_lock = asyncio.Lock()
 
-    async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as ws:
-        await ws.send(json.dumps({"type": "pid", "pid": os.getpid()}))
+    async def safe_send(ws, obj: dict) -> None:
+        async with ws_lock:
+            await ws.send(json.dumps(obj, separators=(",", ":")))
+
+    async def kill_proc() -> None:
+        nonlocal proc
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+        proc = None
+
+    async def command_reader(ws) -> None:
+        async for raw in ws:
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if msg.get("type") == "retry":
+                retry_event.set()
+                await kill_proc()
+
+    async def lyric_loop(ws) -> None:
+        nonlocal proc, last_lines_key
+        track_retry_state = {"id": "", "attempts": 0, "next_retry_at": 0.0}
+        getting_since = None
+        offline_notified = False
+        loop = asyncio.get_running_loop()
 
         while True:
+            retry_event.clear()
+            last_lines_key = None
+            getting_since = None
+
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -40,9 +92,21 @@ async def run_bridge(ws_url: str, players_csv: str, profanity: str) -> None:
                 assert proc.stdout is not None
 
                 while True:
-                    line_bytes = await proc.stdout.readline()
+                    if retry_event.is_set():
+                        break
+
+                    try:
+                        line_bytes = await asyncio.wait_for(proc.stdout.readline(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        # Detect stalled "getting" state (> 25s)
+                        if getting_since is not None and (loop.time() - getting_since) > 25.0:
+                            retry_event.set()
+                            break
+                        continue
+
                     if not line_bytes:
                         break
+
                     raw = line_bytes.decode("utf-8", errors="replace").strip()
                     if not raw.startswith("{"):
                         continue
@@ -52,34 +116,92 @@ async def run_bridge(ws_url: str, players_csv: str, profanity: str) -> None:
                         continue
 
                     payload.pop("tooltip", None)
+                    track_id = payload.get("id", "")
+                    alt = payload.get("alt", "")
+
+                    if track_id != track_retry_state["id"]:
+                        track_retry_state = {"id": track_id, "attempts": 0, "next_retry_at": 0.0}
+
+                    if alt == "getting":
+                        if getting_since is None:
+                            getting_since = loop.time()
+                    else:
+                        getting_since = None
+
+                    if alt == "lyric" and offline_notified:
+                        offline_notified = False
+                        await safe_send(ws, {"type": "net", "offline": False})
+
                     lines = payload.get("lines")
                     if isinstance(lines, list):
                         first_t = lines[0].get("time", -1) if lines else -1
-                        lines_key = (payload.get("id", ""), len(lines), first_t)
+                        lines_key = (track_id, len(lines), first_t)
                         if lines_key == last_lines_key:
                             payload.pop("lines", None)
                         else:
                             last_lines_key = lines_key
-                    elif payload.get("alt", "") == "":
+                    elif alt == "":
                         last_lines_key = None
 
                     payload["type"] = "tick"
-                    await ws.send(json.dumps(payload, separators=(",", ":")))
+                    await safe_send(ws, payload)
 
-                await proc.wait()
+                    # Auto-retry when lyrics failed (e.g. due to dropped network)
+                    if track_id and alt == "no_lyric":
+                        now = loop.time()
+                        if track_retry_state["next_retry_at"] == 0.0:
+                            online = await check_online()
+                            if not online:
+                                offline_notified = True
+                                await safe_send(ws, {"type": "net", "offline": True})
+                                while not retry_event.is_set():
+                                    await asyncio.sleep(4.0)
+                                    if await check_online():
+                                        offline_notified = False
+                                        await safe_send(ws, {"type": "net", "offline": False})
+                                        retry_event.set()
+                                        break
+                                if retry_event.is_set():
+                                    break
+                            elif track_retry_state["attempts"] < 2:
+                                delay = 15.0 if track_retry_state["attempts"] == 0 else 45.0
+                                track_retry_state["next_retry_at"] = now + delay
+                        elif now >= track_retry_state["next_retry_at"]:
+                            track_retry_state["attempts"] += 1
+                            track_retry_state["next_retry_at"] = 0.0
+                            retry_event.set()
+                            break
+
+                await kill_proc()
             except asyncio.CancelledError:
                 raise
             except websockets.ConnectionClosed:
                 break
             except Exception as exc:
-                await ws.send(json.dumps({"type": "error", "message": str(exc)}))
-            finally:
-                if proc is not None and proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-                proc = None
+                await safe_send(ws, {"type": "error", "message": str(exc)})
+                await kill_proc()
 
-            await asyncio.sleep(2.0)
+            if not retry_event.is_set():
+                await asyncio.sleep(2.0)
+
+    async with websockets.connect(ws_url, max_size=4 * 1024 * 1024) as ws:
+        await safe_send(ws, {"type": "pid", "pid": os.getpid()})
+        reader_task = asyncio.create_task(command_reader(ws))
+        loop_task = asyncio.create_task(lyric_loop(ws))
+        try:
+            done, pending = await asyncio.wait(
+                {reader_task, loop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for t in done:
+                exc = t.exception()
+                if exc is not None and not isinstance(exc, (asyncio.CancelledError, websockets.ConnectionClosed)):
+                    raise exc
+        finally:
+            await kill_proc()
 
 
 def main() -> None:

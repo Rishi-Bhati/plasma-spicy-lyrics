@@ -191,27 +191,75 @@ Item {
                     }
                 }
 
-                Rectangle {
-                    radius: 5
-                    color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.22)
-                    border.width: 1
-                    border.color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.45)
-                    implicitWidth: badgeText.implicitWidth + 10
-                    implicitHeight: badgeText.implicitHeight + 5
+                RowLayout {
+                    spacing: 6
 
-                    Text {
-                        id: badgeText
-                        anchors.centerIn: parent
-                        font.pixelSize: 9
-                        font.weight: Font.Bold
-                        font.letterSpacing: 0.6
-                        color: Qt.lighter(root.accentColor, 1.35)
-                        text: {
-                            if (!backend.hasTrack) return "IDLE";
-                            if (backend.alt === "getting") return "SYNCING";
-                            if (backend.alt === "no_lyric") return "NO LYRICS";
-                            return backend.hasWordSync ? "WORD SYNC" : "LINE SYNC";
+                    Rectangle {
+                        radius: 5
+                        color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.22)
+                        border.width: 1
+                        border.color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.45)
+                        implicitWidth: badgeText.implicitWidth + 10
+                        implicitHeight: badgeText.implicitHeight + 5
+
+                        Text {
+                            id: badgeText
+                            anchors.centerIn: parent
+                            font.pixelSize: 9
+                            font.weight: Font.Bold
+                            font.letterSpacing: 0.6
+                            color: Qt.lighter(root.accentColor, 1.35)
+                            text: {
+                                if (!backend.hasTrack) return "IDLE";
+                                if (backend.offline) return "OFFLINE";
+                                if (backend.retrying || backend.alt === "getting") return "SYNCING";
+                                if (backend.alt === "no_lyric") return "NO LYRICS";
+                                return backend.hasWordSync ? "WORD SYNC" : "LINE SYNC";
+                            }
                         }
+                    }
+
+                    // Manual Retry Sync button
+                    Rectangle {
+                        id: retryIconBtn
+                        width: 24
+                        height: 24
+                        radius: 12
+                        color: Qt.rgba(1, 1, 1, retryIconMouse.containsMouse ? 0.16 : 0.08)
+                        Behavior on color { ColorAnimation { duration: 120 } }
+
+                        Kirigami.Icon {
+                            id: retryIcon
+                            anchors.centerIn: parent
+                            width: 14
+                            height: 14
+                            source: "view-refresh"
+                            color: "#ffffff"
+                            RotationAnimator on rotation {
+                                from: 0
+                                to: 360
+                                duration: 900
+                                loops: Animation.Infinite
+                                running: backend.retrying || backend.alt === "getting"
+                                onRunningChanged: {
+                                    if (!running) {
+                                        retryIcon.rotation = 0;
+                                    }
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            id: retryIconMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.retrySync()
+                        }
+
+                        ToolTip.visible: retryIconMouse.containsMouse
+                        ToolTip.text: i18n("Retry lyric sync")
+                        ToolTip.delay: 400
                     }
                 }
             }
@@ -342,8 +390,50 @@ Item {
                         font.weight: Font.DemiBold
                         text: {
                             if (!backend.hasTrack) return i18n("Play a song to see synced lyrics");
-                            if (backend.alt === "getting") return i18n("Fetching synced lyrics…");
-                            return i18n("No synced lyrics available for this track");
+                            if (backend.offline) return i18n("Network lost — retrying automatically when reconnected");
+                            if (backend.retrying || backend.alt === "getting") return i18n("Fetching synced lyrics…");
+                            return i18n("No synced lyrics available yet");
+                        }
+                    }
+
+                    Rectangle {
+                        visible: backend.hasTrack && !backend.retrying && backend.alt !== "getting"
+                        Layout.alignment: Qt.AlignHCenter
+                        Layout.topMargin: 4
+                        radius: 14
+                        implicitWidth: retryPillRow.implicitWidth + 22
+                        implicitHeight: retryPillRow.implicitHeight + 12
+                        color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, retryPillMouse.containsMouse ? 0.95 : 0.80)
+                        Behavior on color { ColorAnimation { duration: 120 } }
+
+                        Row {
+                            id: retryPillRow
+                            anchors.centerIn: parent
+                            spacing: 6
+
+                            Kirigami.Icon {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: 13
+                                height: 13
+                                source: "view-refresh"
+                                color: "#091014"
+                            }
+
+                            Text {
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: i18n("Retry Sync")
+                                color: "#091014"
+                                font.pixelSize: 11
+                                font.weight: Font.Bold
+                            }
+                        }
+
+                        MouseArea {
+                            id: retryPillMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.retrySync()
                         }
                     }
                 }
