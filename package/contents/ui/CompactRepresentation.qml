@@ -29,7 +29,7 @@ Item {
         const curTokens = cur ? cur.tokens : [];
         const lastStarted = !cur || !curTokens || curTokens.length === 0
             || backend.displayPosNs >= curTokens[curTokens.length - 1].startNs;
-        return (lastStarted && backend.displayPosNs >= next.timeNs - 220000000) ? idx + 1 : idx;
+        return (lastStarted && backend.displayPosNs >= next.timeNs - 300000000) ? idx + 1 : idx;
     }
     readonly property var currentLine: (shownLineIndex >= 0 && shownLineIndex < backend.lines.length)
         ? backend.lines[shownLineIndex]
@@ -108,7 +108,6 @@ Item {
                     property int lineIndex: -1
                     required property int index
                     property bool front: index === 0
-                    property bool panAnimated: false
                     readonly property var line: (lineIndex >= 0 && lineIndex < root.backend.lines.length)
                         ? root.backend.lines[lineIndex]
                         : null
@@ -121,8 +120,6 @@ Item {
 
                     function enter() {
                         leaveAnim.stop();
-                        slot.panAnimated = false;
-                        panSettle.restart();
                         enterAnim.restart();
                     }
                     function leave() {
@@ -130,28 +127,17 @@ Item {
                         leaveAnim.restart();
                     }
 
-                    onLineIndexChanged: {
-                        slot.panAnimated = false;
-                        panSettle.restart();
-                    }
-
-                    Timer {
-                        id: panSettle
-                        interval: 120
-                        onTriggered: slot.panAnimated = true
-                    }
-
                     ParallelAnimation {
                         id: enterAnim
-                        NumberAnimation { target: slot; property: "opacity"; to: 1; duration: 180; easing.type: Easing.OutCubic }
-                        NumberAnimation { target: slot; property: "y"; from: 6; to: 0; duration: 260; easing.type: Easing.OutCubic }
+                        NumberAnimation { target: slot; property: "opacity"; to: 1; duration: 280; easing.type: Easing.OutSine }
+                        NumberAnimation { target: slot; property: "y"; from: 5; to: 0; duration: 420; easing.type: Easing.OutSine }
                     }
 
                     SequentialAnimation {
                         id: leaveAnim
                         ParallelAnimation {
-                            NumberAnimation { target: slot; property: "opacity"; to: 0; duration: 160; easing.type: Easing.OutCubic }
-                            NumberAnimation { target: slot; property: "y"; to: -6; duration: 220; easing.type: Easing.OutCubic }
+                            NumberAnimation { target: slot; property: "opacity"; to: 0; duration: 240; easing.type: Easing.InOutSine }
+                            NumberAnimation { target: slot; property: "y"; to: -5; duration: 320; easing.type: Easing.InOutSine }
                         }
                         ScriptAction { script: root.preload(slot) }
                     }
@@ -166,14 +152,9 @@ Item {
                             if (wordLine.contentWidth <= lyricViewport.width) {
                                 return (lyricViewport.width - wordLine.contentWidth) * 0.5;
                             }
-                            const focusCenter = wordLine.activeWordX + wordLine.activeWordWidth * 0.5;
-                            const desired = (lyricViewport.width * 0.45) - focusCenter;
+                            const desired = (lyricViewport.width * 0.45) - wordLine.focusX;
                             const minX = lyricViewport.width - wordLine.contentWidth;
                             return Math.max(minX, Math.min(0, desired));
-                        }
-                        Behavior on x {
-                            enabled: slot.panAnimated
-                            NumberAnimation { duration: 420; easing.type: Easing.OutCubic }
                         }
 
                         opacity: root.backend.isPlaying ? 1.0 : 0.60
@@ -194,8 +175,8 @@ Item {
                             litColor: "#ffffff"
                             accentColor: "#ffffff"
                             enableGlow: true
-                            glowStrength: 0.9
-                            sungGlow: 0.32
+                            glowStrength: 0.85
+                            sungGlow: 0.5
                             glowRadius: 8
                             motion: 0.85
                         }

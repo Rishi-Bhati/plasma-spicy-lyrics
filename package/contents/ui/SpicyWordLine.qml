@@ -37,17 +37,39 @@ Item {
     property real motion: 1.0        // multiplier for lift / swell amplitude
 
     // Motion tuning (font-relative where it matters)
-    readonly property real sweepEdge: 1.6    // softness of the light front, in letters
-    readonly property real waveWidth: 2.4     // how many letters move together
+    readonly property real sweepEdge: 2.4    // softness of the light front, in letters
+    readonly property real waveWidth: 3.5     // how many letters move together
     readonly property real restLift: 0.02     // em a sung letter stays raised
     readonly property real peakLift: 0.05     // em of extra float while singing
     readonly property real peakScale: 0.025   // extra scale at the top of the swell
-    readonly property double minWaveNs: 420000000
-    readonly property double glowAttackNs: 140000000
-    readonly property double glowReleaseNs: 700000000
+    readonly property double minWaveNs: 700000000
+    readonly property double glowAttackNs: 280000000
+    readonly property double glowReleaseNs: 1100000000
+    readonly property double maxTailNs: 220000000 // how far the light may glide into a pause
 
     property real activeWordX: 0
     property real activeWordWidth: 0
+    // Word centres (x) after layout, used for a continuous focus point
+    property var wordCenters: []
+    // Glides at a steady pace from one word's centre to the next between their start times,
+    // so a scrolling line drifts calmly instead of hopping word to word.
+    readonly property real focusX: {
+        const c = wordCenters;
+        if (!c || c.length === 0 || !tokens || tokens.length !== c.length) {
+            return 0;
+        }
+        const i = activeIndex;
+        if (i < 0) {
+            return c[0];
+        }
+        if (i >= c.length - 1) {
+            return c[c.length - 1];
+        }
+        const s0 = Number(tokens[i].startNs || 0);
+        const s1 = Number(tokens[i + 1].startNs || s0);
+        const f = s1 > s0 ? clamp01((displayPosNs - s0) / (s1 - s0)) : 1;
+        return c[i] + (c[i + 1] - c[i]) * f;
+    }
     readonly property real contentWidth: singleLine ? singleRow.implicitWidth : multiFlow.implicitWidth
     readonly property real contentHeight: singleLine ? singleRow.implicitHeight : multiFlow.implicitHeight
 
@@ -89,8 +111,11 @@ Item {
         const t = clamp01(x);
         return t * t * (3 - 2 * t);
     }
-    function sinOut(x) {
-        return Math.sin(clamp01(x) * Math.PI * 0.5);
+    // Calm glide: steady pace for most of the word, then eases to a stop (C1, zero end speed).
+    // No fast start like an ease-out, no slow start like an ease-in-out.
+    function glide(x) {
+        const p = clamp01(x);
+        return p < 0.6 ? 1.25 * p : 1 - 1.5625 * (1 - p) * (1 - p);
     }
     // Soft swell: 0 -> 1 (at ~0.4) -> 0, zero slope at both ends (spring-like settle)
     function swell(a) {
@@ -130,10 +155,16 @@ Item {
                 units.push({ ch: text, x: 0, w: textW });
             }
             const startNs = Number(tk.startNs || 0);
+            const endNs = Math.max(startNs + 1, Number(tk.endNs || startNs + 1));
+            // Let the light settle a little into the following pause instead of halting
+            // exactly on the word end.
+            const nextStart = (i + 1 < toks.length) ? Number(toks[i + 1].startNs || endNs) : endNs + root.maxTailNs;
+            const tailNs = Math.max(0, Math.min(nextStart - endNs, (endNs - startNs) * 0.3, root.maxTailNs));
             out.push({
                 text: text,
                 startNs: startNs,
-                endNs: Math.max(startNs + 1, Number(tk.endNs || startNs + 1)),
+                endNs: endNs,
+                sweepNs: endNs - startNs + tailNs,
                 split: split,
                 n: units.length,
                 units: units,
@@ -163,8 +194,20 @@ Item {
         }
     }
 
+    function updateCenters() {
+        const rep = container();
+        const out = [];
+        for (let i = 0; rep && i < rep.count; i++) {
+            const item = rep.itemAt(i);
+            out.push(item ? item.x + item.width * 0.5 : 0);
+        }
+        root.wordCenters = out;
+        updateActiveBounds();
+    }
+
     onActiveIndexChanged: updateActiveBounds()
-    onWordsChanged: Qt.callLater(updateActiveBounds)
+    onWordsChanged: Qt.callLater(updateCenters)
+    onContentWidthChanged: Qt.callLater(updateCenters)
 
     Component {
         id: wordDelegate
@@ -179,17 +222,18 @@ Item {
             readonly property bool lettered: root.splitLetters && d.split
             readonly property int n: lettered ? d.n : 1
             readonly property double dur: d.endNs - d.startNs
-            readonly property double waveDur: Math.max(dur, root.minWaveNs + n * 35000000)
+            readonly property double sweepDur: d.sweepNs
+            readonly property double waveDur: Math.max(sweepDur * 1.2, root.minWaveNs + n * 40000000)
             readonly property double settleNs: Math.max(waveDur, dur + root.glowReleaseNs)
             // Time since the word started, clamped so finished / future words stop changing.
             readonly property double t: Math.max(-1, Math.min(root.pos - d.startNs, settleNs + 1))
 
-            readonly property real progress: root.clamp01(t / dur)
-            readonly property real eased: root.sinOut(progress)
+            readonly property real progress: root.clamp01(t / sweepDur)
+            readonly property real eased: root.glide(progress)
             // Light front (centre of the soft edge) and motion wave, both measured in letters.
             // The front starts half an edge before the word so the first letter lights on time.
             readonly property real sweep: eased * (n + root.sweepEdge) - root.sweepEdge * 0.5
-            readonly property real wave: root.sinOut(t / waveDur) * (n - 1 + root.waveWidth)
+            readonly property real wave: root.glide(t / waveDur) * (n - 1 + root.waveWidth)
             // Long, held words get a bigger float (Beautiful Lyrics "emphasis")
             readonly property real amp: root.motion * (0.55 + 0.45 * root.clamp01((dur - 250000000) / 900000000))
             readonly property real glow: {

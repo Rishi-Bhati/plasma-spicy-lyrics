@@ -18,7 +18,7 @@
       <default>13</default>
     </entry>
     <entry name="lyricOffsetMs" type="Int">
-      <default>120</default>
+      <default>60</default>
     </entry>
     <entry name="hideWhenIdle" type="Bool">
       <default>false</default>

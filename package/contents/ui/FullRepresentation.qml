@@ -361,7 +361,7 @@ Item {
                                 glowLevel: lineDelegate.isActive ? 1.0 : 0.0
                                 Behavior on glowLevel { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
                                 glowStrength: 1.0
-                                sungGlow: 0.22
+                                sungGlow: 0.4
                                 glowRadius: 12
                             }
 
