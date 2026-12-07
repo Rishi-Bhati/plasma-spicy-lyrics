@@ -9,8 +9,8 @@ Item {
 
     required property var backend
     required property var mainRoot
-    property color accentColor: "#22e58b"
-    property color dominantColor: "#141920"
+    property color accentColor: "#ffffff"
+    property color dominantColor: "#14161b"
 
     readonly property bool isIdle: !backend.hasTrack
     readonly property bool shouldHide: Plasmoid.configuration.hideWhenIdle && isIdle
@@ -50,33 +50,13 @@ Item {
         }
     }
 
-    // Soft left/right alpha gradient mask so overflowing lines fade cleanly instead of slicing letters
-    Item {
-        id: edgeFadeMask
-        anchors.fill: lyricViewport
-        visible: false
-        layer.enabled: true
-
-        Rectangle {
-            anchors.fill: parent
-            gradient: Gradient {
-                orientation: Gradient.Horizontal
-                GradientStop { position: 0.0; color: "transparent" }
-                GradientStop { position: 0.06; color: "white" }
-                GradientStop { position: 0.94; color: "white" }
-                GradientStop { position: 1.0; color: "transparent" }
-            }
-        }
-    }
-
+    // Directly visible viewport (no offscreen MultiEffect mask hiding panel text)
     Item {
         id: lyricViewport
         anchors.fill: parent
-        anchors.leftMargin: 8
-        anchors.rightMargin: 8
+        anchors.leftMargin: 10
+        anchors.rightMargin: 10
         clip: true
-        visible: false
-        layer.enabled: true
 
         Item {
             id: lineSlideContainer
@@ -106,7 +86,7 @@ Item {
                 id: wordTrackWrapper
                 visible: root.showWordLyrics
                 anchors.verticalCenter: parent.verticalCenter
-                height: wordLine.contentHeight + 8
+                height: wordLine.contentHeight + 10
                 width: wordLine.contentWidth
 
                 property real targetPanX: {
@@ -138,10 +118,22 @@ Item {
                     fontFamily: "Noto Sans"
                     fontSize: root.fontSizeCfg
                     fontWeight: Font.Bold
-                    baseColor: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.36)
-                    litColor: Kirigami.Theme.textColor
-                    accentColor: root.accentColor
+                    baseColor: Qt.rgba(1, 1, 1, 0.36)
+                    litColor: "#ffffff"
+                    accentColor: "#ffffff"
                     enableGlow: true
+                }
+
+                // Soft white glow around the active taskbar lyrics
+                MultiEffect {
+                    anchors.fill: wordLine
+                    source: wordLine
+                    opacity: backend.isPlaying ? 0.65 : 0.20
+                    shadowEnabled: true
+                    shadowColor: "#ffffff"
+                    shadowBlur: 0.85
+                    shadowHorizontalOffset: 0
+                    shadowVerticalOffset: 0
                 }
             }
 
@@ -161,7 +153,7 @@ Item {
                             width: 4
                             height: 4
                             radius: 2
-                            color: root.accentColor
+                            color: "#ffffff"
                             SequentialAnimation on opacity {
                                 running: backend.alt === "music" && backend.isPlaying
                                 loops: Animation.Infinite
@@ -180,7 +172,7 @@ Item {
                     font.family: "Noto Sans"
                     font.pixelSize: root.fontSizeCfg
                     font.weight: Font.DemiBold
-                    color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, backend.hasTrack ? 0.88 : 0.55)
+                    color: Qt.rgba(1, 1, 1, backend.hasTrack ? 0.90 : 0.55)
                     text: {
                         if (!backend.hasTrack) {
                             return "♪ Lyrics";
@@ -196,12 +188,5 @@ Item {
                 }
             }
         }
-    }
-
-    MultiEffect {
-        anchors.fill: lyricViewport
-        source: lyricViewport
-        maskEnabled: true
-        maskSource: edgeFadeMask
     }
 }

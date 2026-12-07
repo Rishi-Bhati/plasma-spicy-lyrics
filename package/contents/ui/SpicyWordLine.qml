@@ -11,9 +11,9 @@ Item {
     property int fontSize: 16
     property int fontWeight: Font.DemiBold
     property string fontFamily: "Noto Sans"
-    property color baseColor: Qt.rgba(1, 1, 1, 0.36)
+    property color baseColor: Qt.rgba(1, 1, 1, 0.32)
     property color litColor: "#ffffff"
-    property color accentColor: "#22e58b"
+    property color accentColor: "#ffffff"
     property bool singleLine: false
     property real maxWidth: 380
     property bool enableGlow: true
@@ -97,29 +97,42 @@ Item {
             width: baseLabel.implicitWidth + (modelData.hasSpaceAfter ? sharedSpaceMetric.implicitWidth : 0)
             height: baseLabel.implicitHeight
 
-            // Cheerful kinetic bounce + lift on active word
+            // Kinetic lift + pop on active word
             y: isSingingNow ? (root.singleLine ? -1.8 : -2.8) : 0
-            scale: isSingingNow ? (root.singleLine ? 1.07 : 1.09) : 1.0
+            scale: isSingingNow ? (root.singleLine ? 1.08 : 1.10) : 1.0
             transformOrigin: Item.Center
 
             Behavior on y {
-                NumberAnimation { duration: 210; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
+                NumberAnimation { duration: 200; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
             }
             Behavior on scale {
-                NumberAnimation { duration: 210; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
+                NumberAnimation { duration: 200; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
             }
 
-            // Lightweight SDF glow halo (zero extra render targets)
+            // Inner soft white halo (lightweight SDF)
             Text {
                 visible: root.enableGlow && root.lineActive && (wordItem.isSingingNow || wordItem.isLit)
                 text: wordItem.modelData.text
                 font.family: root.fontFamily
                 font.pixelSize: root.fontSize
                 font.weight: root.fontWeight
-                color: root.accentColor
-                scale: wordItem.isSingingNow ? 1.05 : 1.01
-                opacity: wordItem.isSingingNow ? 0.55 : (wordItem.isLit ? 0.18 : 0.0)
-                Behavior on opacity { NumberAnimation { duration: 160 } }
+                color: "#ffffff"
+                scale: wordItem.isSingingNow ? 1.06 : 1.02
+                opacity: wordItem.isSingingNow ? 0.55 : (wordItem.isLit ? 0.24 : 0.0)
+                Behavior on opacity { NumberAnimation { duration: 150 } }
+            }
+
+            // Outer soft white aura
+            Text {
+                visible: root.enableGlow && root.lineActive && wordItem.isSingingNow
+                text: wordItem.modelData.text
+                font.family: root.fontFamily
+                font.pixelSize: root.fontSize
+                font.weight: root.fontWeight
+                color: "#ffffff"
+                scale: 1.12
+                opacity: wordItem.isSingingNow ? 0.25 : 0.0
+                Behavior on opacity { NumberAnimation { duration: 150 } }
             }
 
             // Unlit base word
@@ -132,7 +145,7 @@ Item {
                 color: root.baseColor
             }
 
-            // Left-to-right karaoke fill sweep
+            // Left-to-right pure white karaoke sweep
             Item {
                 id: sweepClip
                 clip: true
@@ -145,25 +158,23 @@ Item {
                     font.family: root.fontFamily
                     font.pixelSize: root.fontSize
                     font.weight: root.fontWeight
-                    color: wordItem.isSingingNow
-                        ? Qt.lighter(root.accentColor, 1.45)
-                        : root.litColor
+                    color: root.litColor
                 }
             }
 
-            // Extra radiant bloom on active word in concert popup
+            // Radiant white bloom on active word in popup
             MultiEffect {
                 visible: root.enableGlow && root.lineActive && !root.singleLine
                 anchors.fill: sweepClip
                 source: sweepClip
-                opacity: wordItem.isSingingNow ? 0.92 : 0.0
+                opacity: wordItem.isSingingNow ? 1.0 : (wordItem.isLit ? 0.35 : 0.0)
                 shadowEnabled: true
-                shadowColor: root.accentColor
+                shadowColor: "#ffffff"
                 shadowBlur: 1.0
                 shadowHorizontalOffset: 0
                 shadowVerticalOffset: 0
                 Behavior on opacity {
-                    NumberAnimation { duration: 160 }
+                    NumberAnimation { duration: 150 }
                 }
             }
         }

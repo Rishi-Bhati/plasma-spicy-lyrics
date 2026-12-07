@@ -31,38 +31,8 @@ PlasmoidItem {
         return sub;
     }
 
-    function boostVibrantAccent(c) {
-        if (!c || c.a <= 0) {
-            return "#22e58b";
-        }
-        // Monochrome / dark album covers (e.g. Cigarettes After Sex) get a vivid default accent
-        if (c.hslSaturation < 0.28) {
-            return "#22e58b";
-        }
-        const sat = Math.max(0.80, Math.min(1.0, c.hslSaturation * 1.25));
-        const light = Math.max(0.58, Math.min(0.68, c.hslLightness));
-        return Qt.hsla(c.hslHue, sat, light, 1.0);
-    }
-
-    Image {
-        id: colorProbeImage
-        visible: false
-        source: backend.coverUrl
-        asynchronous: true
-    }
-
-    Kirigami.ImageColors {
-        id: imageColors
-        source: backend.coverUrl !== "" ? colorProbeImage : null
-    }
-
-    readonly property color effectiveAccent: (backend.coverUrl !== "" && imageColors.highlight)
-        ? boostVibrantAccent(imageColors.highlight)
-        : "#22e58b"
-    readonly property color effectiveDominant: (backend.coverUrl !== "" && imageColors.dominant && imageColors.dominant.a > 0)
-        ? imageColors.dominant
-        : "#141920"
-
+    readonly property color effectiveAccent: "#ffffff"
+    readonly property color effectiveDominant: "#14161b"
     readonly property alias backend: lyricBackend
 
     LyricBackend {

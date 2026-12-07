@@ -91,9 +91,9 @@ Item {
             anchors.fill: parent
             radius: 8
             gradient: Gradient {
-                GradientStop { position: 0.0; color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, backend.isPlaying ? 0.14 : 0.05) }
-                GradientStop { position: 0.45; color: Qt.rgba(root.dominantColor.r * 0.3, root.dominantColor.g * 0.3, root.dominantColor.b * 0.3, 0.08) }
-                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.18) }
+                GradientStop { position: 0.0; color: Qt.rgba(1, 1, 1, backend.isPlaying ? 0.05 : 0.02) }
+                GradientStop { position: 0.50; color: Qt.rgba(0, 0, 0, 0.06) }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.22) }
             }
         }
 
@@ -185,7 +185,7 @@ Item {
                         height: 6
                         radius: 3
                         visible: backend.hasTrack
-                        color: backend.offline ? "#f87171" : root.accentColor
+                        color: backend.offline ? "#f87171" : "#ffffff"
                     }
 
                     Text {
@@ -193,7 +193,7 @@ Item {
                         font.pixelSize: 9
                         font.weight: Font.Bold
                         font.letterSpacing: 0.6
-                        color: backend.offline ? "#fca5a5" : Qt.lighter(root.accentColor, 1.35)
+                        color: backend.offline ? "#fca5a5" : Qt.rgba(1, 1, 1, 0.85)
                         text: {
                             if (!backend.hasTrack) return "";
                             if (backend.offline) return "OFFLINE";
@@ -579,7 +579,7 @@ Item {
                             width: 30
                             height: 30
                             radius: 15
-                            color: playMouse.containsMouse ? Qt.lighter(root.accentColor, 1.15) : root.accentColor
+                            color: Qt.rgba(1, 1, 1, playMouse.containsMouse ? 1.0 : 0.90)
                             Behavior on color { ColorAnimation { duration: 120 } }
 
                             Kirigami.Icon {
