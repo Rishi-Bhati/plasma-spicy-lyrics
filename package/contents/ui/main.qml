@@ -39,6 +39,7 @@ PlasmoidItem {
         id: lyricBackend
         players: Plasmoid.configuration.players
         profanityFilter: Plasmoid.configuration.profanityFilter
+        offsetMs: Plasmoid.configuration.lyricOffsetMs
         animationNeeded: main.expanded || !Plasmoid.configuration.hideWhenIdle || lyricBackend.hasTrack
     }
 

@@ -17,6 +17,9 @@
     <entry name="panelFontSize" type="Int">
       <default>13</default>
     </entry>
+    <entry name="lyricOffsetMs" type="Int">
+      <default>120</default>
+    </entry>
     <entry name="hideWhenIdle" type="Bool">
       <default>false</default>
     </entry>

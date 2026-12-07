@@ -186,8 +186,9 @@ Item {
 
             readonly property real progress: root.clamp01(t / dur)
             readonly property real eased: root.sinOut(progress)
-            // Light front and motion wave, both measured in letters
-            readonly property real sweep: eased * (n - 1 + root.sweepEdge)
+            // Light front (centre of the soft edge) and motion wave, both measured in letters.
+            // The front starts half an edge before the word so the first letter lights on time.
+            readonly property real sweep: eased * (n + root.sweepEdge) - root.sweepEdge * 0.5
             readonly property real wave: root.sinOut(t / waveDur) * (n - 1 + root.waveWidth)
             // Long, held words get a bigger float (Beautiful Lyrics "emphasis")
             readonly property real amp: root.motion * (0.55 + 0.45 * root.clamp01((dur - 250000000) / 900000000))
@@ -245,7 +246,7 @@ Item {
 
                         readonly property bool sweepMode: word.animated && !word.lettered
                         readonly property real lit: word.animated
-                            ? (word.lettered ? root.smooth((word.sweep - index) / root.sweepEdge) : 0)
+                            ? (word.lettered ? root.smooth((word.sweep - index) / root.sweepEdge + 0.5) : 0)
                             : (root.isPastLine ? 1 : 0)
                         readonly property real phase: word.animated
                             ? root.clamp01((word.wave - index) / root.waveWidth)

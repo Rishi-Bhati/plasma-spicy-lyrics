@@ -290,7 +290,7 @@ Item {
                         highlightRangeMode: root.autoFollow ? ListView.StrictlyEnforceRange : ListView.NoHighlightRange
                         preferredHighlightBegin: height * 0.28
                         preferredHighlightEnd: height * 0.42
-                        highlightMoveDuration: 380
+                        highlightMoveDuration: 300
                         highlightMoveVelocity: -1
 
                         topMargin: 22

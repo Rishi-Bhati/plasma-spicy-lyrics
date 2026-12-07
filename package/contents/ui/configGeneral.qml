@@ -12,6 +12,7 @@ KCM.SimpleKCM {
     property alias cfg_panelWidth: panelWidthSpin.value
     property alias cfg_panelFontSize: panelFontSizeSpin.value
     property alias cfg_hideWhenIdle: hideWhenIdleCheck.checked
+    property alias cfg_lyricOffsetMs: lyricOffsetSpin.value
 
     Kirigami.FormLayout {
         Layout.fillWidth: true
@@ -50,6 +51,20 @@ KCM.SimpleKCM {
             Kirigami.FormData.label: i18n("Taskbar font size (px):")
             from: 10
             to: 24
+        }
+
+        SpinBox {
+            id: lyricOffsetSpin
+            Kirigami.FormData.label: i18n("Lyrics timing offset (ms):")
+            from: -1000
+            to: 1000
+            stepSize: 20
+        }
+
+        Label {
+            text: i18n("Positive values show lyrics earlier, negative values later.")
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
         }
 
         CheckBox {

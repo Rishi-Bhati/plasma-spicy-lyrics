@@ -8,6 +8,8 @@ Item {
     property string players: ""
     property string profanityFilter: "none"
     property bool animationNeeded: true
+    property int offsetMs: 0 // visual lead: positive shows lyrics earlier
+    readonly property double offsetNs: offsetMs * 1000000
 
     readonly property string waybarLyricCmd: "$(command -v waybar-lyric || printf '%s' \"$HOME/.local/bin/waybar-lyric\")"
     readonly property string bridgePath: Qt.resolvedUrl("tools/lyricBridge").toString().replace(/^file:\/\//, "")
@@ -155,7 +157,7 @@ Item {
         if (!arr || arr.length === 0) {
             return -1;
         }
-        const target = posNs + 45000000; // 45ms visual lookahead
+        const target = posNs + 150000000; // activate lines slightly early so they are in place on time
         if (target < arr[0].timeNs) {
             return -1;
         }
@@ -223,8 +225,9 @@ Item {
             const pos = Number(info.position || 0);
             root.serverPosNs = pos;
             root.serverStampMs = Date.now();
-            if (trackChanged || root.status !== "Playing" || Math.abs(root.displayPosNs - pos) > 400000000) {
-                root.displayPosNs = pos;
+            const target = pos + root.offsetNs;
+            if (trackChanged || root.status !== "Playing" || Math.abs(root.displayPosNs - target) > 400000000) {
+                root.displayPosNs = target;
             }
         }
 
@@ -292,15 +295,15 @@ Item {
     function previousTrack() { runPlayerControl("previous"); }
     function seekToSeconds(sec) {
         const clamped = Math.max(0, Math.round(sec));
-        root.displayPosNs = clamped * 1000000000;
-        root.serverPosNs = root.displayPosNs;
+        root.serverPosNs = clamped * 1000000000;
+        root.displayPosNs = root.serverPosNs + root.offsetNs;
         root.serverStampMs = Date.now();
         runPlayerControl("position " + clamped + "s");
     }
     function seekToLine(lineIndex) {
         if (lineIndex >= 0 && lineIndex < root.lines.length) {
-            root.displayPosNs = root.lines[lineIndex].timeNs;
-            root.serverPosNs = root.displayPosNs;
+            root.serverPosNs = root.lines[lineIndex].timeNs;
+            root.displayPosNs = root.serverPosNs + Math.max(0, root.offsetNs);
             root.serverStampMs = Date.now();
             root.activeLineIndex = lineIndex;
             runPlayerControl("position --lyric " + (lineIndex + 1));
@@ -312,7 +315,7 @@ Item {
         onTriggered: {
             // waybar-lyric only reports on change (every ~0.2-1.3s), so extrapolate the last
             // reported position with the wall clock and glide the display clock onto it.
-            const expected = root.serverPosNs + (Date.now() - root.serverStampMs) * 1000000;
+            const expected = root.serverPosNs + (Date.now() - root.serverStampMs) * 1000000 + root.offsetNs;
             let nextPos = root.displayPosNs + frameTime * 1000000000;
             const err = expected - nextPos;
             if (Math.abs(err) > 400000000) {

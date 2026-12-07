@@ -16,8 +16,8 @@ Item {
     readonly property int fixedWidth: shouldHide ? 0 : Plasmoid.configuration.panelWidth
     readonly property int fontSizeCfg: Plasmoid.configuration.panelFontSize
 
-    // Line shown in the panel. Hands off to the next line a little early once every word of
-    // the current line is done, so the incoming line has finished fading in when it starts.
+    // Line shown in the panel. Hands off to the next line a little early (once the current
+    // line's last word has started) so the incoming line is fully in when its first word starts.
     readonly property int shownLineIndex: {
         const lines = backend.lines;
         const idx = backend.activeLineIndex;
@@ -27,9 +27,9 @@ Item {
         const next = lines[idx + 1];
         const cur = idx >= 0 ? lines[idx] : null;
         const curTokens = cur ? cur.tokens : [];
-        const curDone = !cur || !curTokens || curTokens.length === 0
-            || backend.displayPosNs >= curTokens[curTokens.length - 1].endNs;
-        return (curDone && backend.displayPosNs >= next.timeNs - 260000000) ? idx + 1 : idx;
+        const lastStarted = !cur || !curTokens || curTokens.length === 0
+            || backend.displayPosNs >= curTokens[curTokens.length - 1].startNs;
+        return (lastStarted && backend.displayPosNs >= next.timeNs - 220000000) ? idx + 1 : idx;
     }
     readonly property var currentLine: (shownLineIndex >= 0 && shownLineIndex < backend.lines.length)
         ? backend.lines[shownLineIndex]
@@ -143,15 +143,15 @@ Item {
 
                     ParallelAnimation {
                         id: enterAnim
-                        NumberAnimation { target: slot; property: "opacity"; to: 1; duration: 320; easing.type: Easing.OutCubic }
-                        NumberAnimation { target: slot; property: "y"; from: 7; to: 0; duration: 380; easing.type: Easing.OutCubic }
+                        NumberAnimation { target: slot; property: "opacity"; to: 1; duration: 180; easing.type: Easing.OutCubic }
+                        NumberAnimation { target: slot; property: "y"; from: 6; to: 0; duration: 260; easing.type: Easing.OutCubic }
                     }
 
                     SequentialAnimation {
                         id: leaveAnim
                         ParallelAnimation {
-                            NumberAnimation { target: slot; property: "opacity"; to: 0; duration: 240; easing.type: Easing.InOutCubic }
-                            NumberAnimation { target: slot; property: "y"; to: -7; duration: 300; easing.type: Easing.InOutCubic }
+                            NumberAnimation { target: slot; property: "opacity"; to: 0; duration: 160; easing.type: Easing.OutCubic }
+                            NumberAnimation { target: slot; property: "y"; to: -6; duration: 220; easing.type: Easing.OutCubic }
                         }
                         ScriptAction { script: root.preload(slot) }
                     }
