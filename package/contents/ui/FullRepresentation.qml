@@ -9,12 +9,11 @@ Item {
     id: root
 
     required property var backend
-    property color accentColor: "#1ed760"
-    property color dominantColor: "#12161c"
+    property color accentColor: "#22e58b"
+    property color dominantColor: "#141920"
 
     property bool autoFollow: true
 
-    // Compact concert popup sizing
     Layout.preferredWidth: 340
     Layout.preferredHeight: 410
     Layout.minimumWidth: 280
@@ -36,8 +35,7 @@ Item {
         if (!autoFollow || backend.lines.length === 0) {
             return;
         }
-        const target = Math.max(0, backend.activeLineIndex);
-        lyricsList.currentIndex = target;
+        lyricsList.currentIndex = Math.max(0, backend.activeLineIndex);
     }
 
     Connections {
@@ -61,12 +59,11 @@ Item {
         }
     }
 
-    Rectangle {
+    // Seamless ambient canvas inside Plasma's native popup frame (no double border, no sharp circle)
+    Item {
         id: backdrop
         anchors.fill: parent
-        radius: 12
         clip: true
-        color: "#0b0d12"
 
         Image {
             id: bgCover
@@ -83,46 +80,36 @@ Item {
             visible: backend.coverUrl !== ""
             blurEnabled: true
             blur: 1.0
-            blurMax: 56
-            saturation: 0.45
-            brightness: -0.28
-            opacity: 0.85
+            blurMax: 64
+            saturation: 0.70
+            brightness: -0.35
+            opacity: 0.42
         }
 
+        // Smooth top-to-bottom ambient glow wash (no hard circle edges)
         Rectangle {
             anchors.fill: parent
+            radius: 8
             gradient: Gradient {
-                GradientStop { position: 0.0; color: Qt.rgba(root.dominantColor.r * 0.45, root.dominantColor.g * 0.45, root.dominantColor.b * 0.45, 0.68) }
-                GradientStop { position: 0.55; color: Qt.rgba(0.05, 0.06, 0.09, 0.82) }
-                GradientStop { position: 1.0; color: Qt.rgba(0.03, 0.04, 0.06, 0.94) }
+                GradientStop { position: 0.0; color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, backend.isPlaying ? 0.14 : 0.05) }
+                GradientStop { position: 0.45; color: Qt.rgba(root.dominantColor.r * 0.3, root.dominantColor.g * 0.3, root.dominantColor.b * 0.3, 0.08) }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.18) }
             }
-        }
-
-        Rectangle {
-            width: parent.width * 0.9
-            height: 150
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.top: parent.top
-            anchors.topMargin: -75
-            radius: 75
-            color: root.accentColor
-            opacity: backend.isPlaying ? 0.14 : 0.06
-            Behavior on opacity { NumberAnimation { duration: 400 } }
         }
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: 12
-            spacing: 10
+            anchors.margins: 10
+            spacing: 8
 
-            // Compact Header
+            // Minimal Header
             RowLayout {
                 Layout.fillWidth: true
                 spacing: 10
 
                 Item {
-                    Layout.preferredWidth: 42
-                    Layout.preferredHeight: 42
+                    Layout.preferredWidth: 38
+                    Layout.preferredHeight: 38
 
                     Image {
                         id: headerArt
@@ -136,7 +123,7 @@ Item {
                     Rectangle {
                         id: headerArtMask
                         anchors.fill: parent
-                        radius: 8
+                        radius: 7
                         visible: false
                         layer.enabled: true
                     }
@@ -147,35 +134,32 @@ Item {
                         visible: backend.coverUrl !== ""
                         maskEnabled: true
                         maskSource: headerArtMask
-                        shadowEnabled: true
-                        shadowColor: Qt.rgba(0, 0, 0, 0.55)
-                        shadowBlur: 0.5
-                        shadowVerticalOffset: 3
                     }
 
                     Rectangle {
                         anchors.fill: parent
-                        radius: 8
+                        radius: 7
                         visible: backend.coverUrl === ""
-                        color: Qt.rgba(1, 1, 1, 0.08)
+                        color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.08)
                         Kirigami.Icon {
                             anchors.centerIn: parent
-                            width: 22
-                            height: 22
+                            width: 20
+                            height: 20
                             source: "folder-music-symbolic"
-                            color: Qt.rgba(1, 1, 1, 0.65)
+                            color: Kirigami.Theme.textColor
                         }
                     }
                 }
 
                 ColumnLayout {
                     Layout.fillWidth: true
-                    spacing: 2
+                    spacing: 1
 
                     Text {
                         Layout.fillWidth: true
                         text: backend.title !== "" ? backend.title : i18n("No active music")
                         color: "#ffffff"
+                        font.family: "Noto Sans"
                         font.pixelSize: 14
                         font.weight: Font.Bold
                         elide: Text.ElideRight
@@ -186,46 +170,45 @@ Item {
                         visible: backend.artistsDisplay !== ""
                         text: backend.artistsDisplay
                         color: Qt.rgba(1, 1, 1, 0.68)
+                        font.family: "Noto Sans"
                         font.pixelSize: 11
                         elide: Text.ElideRight
                     }
                 }
 
+                // Subtle sync status + Retry button
                 RowLayout {
                     spacing: 6
 
                     Rectangle {
-                        radius: 5
-                        color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.22)
-                        border.width: 1
-                        border.color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.45)
-                        implicitWidth: badgeText.implicitWidth + 10
-                        implicitHeight: badgeText.implicitHeight + 5
+                        width: 6
+                        height: 6
+                        radius: 3
+                        visible: backend.hasTrack
+                        color: backend.offline ? "#f87171" : root.accentColor
+                    }
 
-                        Text {
-                            id: badgeText
-                            anchors.centerIn: parent
-                            font.pixelSize: 9
-                            font.weight: Font.Bold
-                            font.letterSpacing: 0.6
-                            color: Qt.lighter(root.accentColor, 1.35)
-                            text: {
-                                if (!backend.hasTrack) return "IDLE";
-                                if (backend.offline) return "OFFLINE";
-                                if (backend.retrying || backend.alt === "getting") return "SYNCING";
-                                if (backend.alt === "no_lyric") return "NO LYRICS";
-                                return backend.hasWordSync ? "WORD SYNC" : "LINE SYNC";
-                            }
+                    Text {
+                        font.family: "Noto Sans"
+                        font.pixelSize: 9
+                        font.weight: Font.Bold
+                        font.letterSpacing: 0.6
+                        color: backend.offline ? "#fca5a5" : Qt.lighter(root.accentColor, 1.35)
+                        text: {
+                            if (!backend.hasTrack) return "";
+                            if (backend.offline) return "OFFLINE";
+                            if (backend.retrying || backend.alt === "getting") return "SYNCING";
+                            if (backend.alt === "no_lyric") return "NO LYRICS";
+                            return backend.hasWordSync ? "WORD" : "LINE";
                         }
                     }
 
-                    // Manual Retry Sync button
                     Rectangle {
                         id: retryIconBtn
                         width: 24
                         height: 24
                         radius: 12
-                        color: Qt.rgba(1, 1, 1, retryIconMouse.containsMouse ? 0.16 : 0.08)
+                        color: Qt.rgba(1, 1, 1, retryIconMouse.containsMouse ? 0.16 : 0.06)
                         Behavior on color { ColorAnimation { duration: 120 } }
 
                         Kirigami.Icon {
@@ -270,100 +253,131 @@ Item {
                 color: Qt.rgba(1, 1, 1, 0.08)
             }
 
-            // Synced Lyrics List
+            // Vertical fade mask so top/bottom lyric lines melt smoothly
             Item {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
 
-                ListView {
-                    id: lyricsList
-                    anchors.fill: parent
-                    clip: true
-                    spacing: 10
-                    model: backend.lines
-                    boundsBehavior: Flickable.StopAtBounds
-                    highlightRangeMode: root.autoFollow ? ListView.StrictlyEnforceRange : ListView.NoHighlightRange
-                    preferredHighlightBegin: height * 0.28
-                    preferredHighlightEnd: height * 0.40
-                    highlightMoveDuration: 360
-                    highlightMoveVelocity: -1
-
-                    topMargin: 16
-                    bottomMargin: height * 0.45
-
-                    onMovementStarted: {
-                        root.autoFollow = false;
-                        resumeSyncTimer.restart();
+                Item {
+                    id: listFadeMask
+                    anchors.fill: lyricsViewport
+                    visible: false
+                    layer.enabled: true
+                    Rectangle {
+                        anchors.fill: parent
+                        gradient: Gradient {
+                            GradientStop { position: 0.0; color: "transparent" }
+                            GradientStop { position: 0.08; color: "white" }
+                            GradientStop { position: 0.88; color: "white" }
+                            GradientStop { position: 1.0; color: "transparent" }
+                        }
                     }
+                }
 
-                    WheelHandler {
-                        onWheel: {
+                Item {
+                    id: lyricsViewport
+                    anchors.fill: parent
+                    visible: false
+                    layer.enabled: true
+
+                    ListView {
+                        id: lyricsList
+                        anchors.fill: parent
+                        clip: true
+                        spacing: 12
+                        model: backend.lines
+                        boundsBehavior: Flickable.StopAtBounds
+                        highlightRangeMode: root.autoFollow ? ListView.StrictlyEnforceRange : ListView.NoHighlightRange
+                        preferredHighlightBegin: height * 0.28
+                        preferredHighlightEnd: height * 0.42
+                        highlightMoveDuration: 380
+                        highlightMoveVelocity: -1
+
+                        topMargin: 22
+                        bottomMargin: height * 0.45
+
+                        onMovementStarted: {
                             root.autoFollow = false;
                             resumeSyncTimer.restart();
                         }
-                    }
 
-                    delegate: Item {
-                        id: lineDelegate
-                        required property var modelData
-                        required property int index
-
-                        readonly property bool isActive: index === backend.activeLineIndex
-                        readonly property bool isPast: backend.activeLineIndex >= 0 && index < backend.activeLineIndex
-                        readonly property int dist: Math.abs(index - Math.max(0, backend.activeLineIndex))
-                        readonly property real targetOpacity: isActive
-                            ? 1.0
-                            : (isPast ? 0.34 : (dist === 1 ? 0.58 : (dist === 2 ? 0.40 : 0.26)))
-                        readonly property real targetScale: isActive ? 1.0 : 0.95
-
-                        width: lyricsList.width
-                        height: lineContent.contentHeight + 10
-
-                        opacity: targetOpacity
-                        scale: targetScale
-                        transformOrigin: Item.Left
-
-                        Behavior on opacity { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-                        Behavior on scale { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
-
-                        Rectangle {
-                            anchors.fill: parent
-                            anchors.leftMargin: -4
-                            anchors.rightMargin: -4
-                            radius: 6
-                            color: Qt.rgba(1, 1, 1, lineMouse.containsMouse ? 0.07 : 0.0)
-                            Behavior on color { ColorAnimation { duration: 120 } }
+                        WheelHandler {
+                            onWheel: {
+                                root.autoFollow = false;
+                                resumeSyncTimer.restart();
+                            }
                         }
 
-                        SpicyWordLine {
-                            id: lineContent
-                            anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 4
-                            maxWidth: parent.width - 4
-                            tokens: lineDelegate.modelData.tokens
-                            displayPosNs: backend.displayPosNs
-                            lineActive: lineDelegate.isActive
-                            isPastLine: lineDelegate.isPast
-                            singleLine: false
-                            fontSize: lineDelegate.isActive ? 15 : 14
-                            fontWeight: Font.Bold
-                            baseColor: Qt.rgba(1, 1, 1, 0.34)
-                            litColor: "#ffffff"
-                            accentColor: root.accentColor
-                            enableGlow: lineDelegate.isActive
-                        }
+                        delegate: Item {
+                            id: lineDelegate
+                            required property var modelData
+                            required property int index
 
-                        MouseArea {
-                            id: lineMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
-                                root.autoFollow = true;
-                                backend.seekToLine(lineDelegate.index);
+                            readonly property bool isActive: index === backend.activeLineIndex
+                            readonly property bool isPast: backend.activeLineIndex >= 0 && index < backend.activeLineIndex
+                            readonly property int dist: Math.abs(index - Math.max(0, backend.activeLineIndex))
+                            readonly property real targetOpacity: isActive
+                                ? 1.0
+                                : (isPast ? 0.34 : (dist === 1 ? 0.60 : (dist === 2 ? 0.40 : 0.26)))
+                            readonly property real targetScale: isActive ? 1.0 : 0.94
+
+                            width: lyricsList.width
+                            height: lineContent.contentHeight + 10
+
+                            opacity: targetOpacity
+                            scale: targetScale
+                            transformOrigin: Item.Left
+
+                            Behavior on opacity { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+                            Behavior on scale { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.leftMargin: -4
+                                anchors.rightMargin: -4
+                                radius: 6
+                                color: Qt.rgba(1, 1, 1, lineMouse.containsMouse ? 0.07 : 0.0)
+                                Behavior on color { ColorAnimation { duration: 120 } }
+                            }
+
+                            SpicyWordLine {
+                                id: lineContent
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: parent.width - 4
+                                maxWidth: parent.width - 4
+                                tokens: lineDelegate.modelData.tokens
+                                displayPosNs: backend.displayPosNs
+                                lineActive: lineDelegate.isActive
+                                isPastLine: lineDelegate.isPast
+                                singleLine: false
+                                fontFamily: "Noto Sans"
+                                fontSize: lineDelegate.isActive ? 17 : 15
+                                fontWeight: Font.Bold
+                                baseColor: Qt.rgba(1, 1, 1, 0.34)
+                                litColor: "#ffffff"
+                                accentColor: root.accentColor
+                                enableGlow: lineDelegate.isActive
+                            }
+
+                            MouseArea {
+                                id: lineMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    root.autoFollow = true;
+                                    backend.seekToLine(lineDelegate.index);
+                                }
                             }
                         }
                     }
+                }
+
+                MultiEffect {
+                    anchors.fill: lyricsViewport
+                    source: lyricsViewport
+                    maskEnabled: true
+                    maskSource: listFadeMask
                 }
 
                 ColumnLayout {
@@ -386,6 +400,7 @@ Item {
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.WordWrap
                         color: Qt.rgba(1, 1, 1, 0.72)
+                        font.family: "Noto Sans"
                         font.pixelSize: 13
                         font.weight: Font.DemiBold
                         text: {
@@ -403,7 +418,7 @@ Item {
                         radius: 14
                         implicitWidth: retryPillRow.implicitWidth + 22
                         implicitHeight: retryPillRow.implicitHeight + 12
-                        color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, retryPillMouse.containsMouse ? 0.95 : 0.80)
+                        color: Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, retryPillMouse.containsMouse ? 0.95 : 0.82)
                         Behavior on color { ColorAnimation { duration: 120 } }
 
                         Row {
@@ -423,6 +438,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 text: i18n("Retry Sync")
                                 color: "#091014"
+                                font.family: "Noto Sans"
                                 font.pixelSize: 11
                                 font.weight: Font.Bold
                             }
@@ -453,6 +469,7 @@ Item {
                         anchors.centerIn: parent
                         text: i18n("Resume Sync")
                         color: "#091014"
+                        font.family: "Noto Sans"
                         font.pixelSize: 11
                         font.weight: Font.Bold
                     }
@@ -529,8 +546,8 @@ Item {
                         anchors.left: parent.left
                         anchors.verticalCenter: parent.verticalCenter
                         color: Qt.rgba(1, 1, 1, 0.58)
+                        font.family: "Noto Sans"
                         font.pixelSize: 10
-                        font.family: "monospace"
                         text: backend.formatTimeNs(backend.displayPosNs)
                     }
 
@@ -607,8 +624,8 @@ Item {
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         color: Qt.rgba(1, 1, 1, 0.58)
+                        font.family: "Noto Sans"
                         font.pixelSize: 10
-                        font.family: "monospace"
                         text: backend.formatTimeNs(backend.lengthNs)
                     }
                 }

@@ -21,7 +21,7 @@ A KDE Plasma 6 taskbar widget and concert-view popup for real-time word-by-word 
 
 - **KDE Plasma 6** (`plasmashell` 6.0+, `kpackagetool6`)
 - **Qt 6** with `QtWebSockets` and `QtQuick.Effects` (`qt6-websockets`, `qt6-declarative`)
-- **Python 3** with [`websockets`](https://pypi.org/project/websockets/) (`python-websockets` on Arch)
+- **GCC + OpenSSL headers** (`gcc`, `openssl`) to compile the tiny (~27 KB, ~2 MB RSS) native C WebSocket bridge
 - **[waybar-lyric](https://github.com/Nadim147c/waybar-lyric)** installed in `$PATH` or `~/.local/bin/waybar-lyric`
 - Any MPRIS-compatible music player (`spotify`, `spotifast`, `spotify_player`, browser MPRIS, etc.)
 
@@ -40,7 +40,7 @@ Then right-click your KDE Plasma panel → **Add or Manage Widgets...** → sear
 
 ## Architecture
 
-- `package/contents/ui/tools/lyricBridge`: Streams `waybar-lyric -q -d -T -u 100ms` over a local WebSocket and deduplicates the per-track `lines` payload so continuous ticks stay ~740 bytes.
+- `src/lyric-bridge.c` → `package/contents/ui/tools/lyricBridge`: Native C11 WebSocket bridge (~27 KB binary, ~2 MB RAM) that streams `waybar-lyric -q -d -T -u 100ms`, deduplicates `lines` per track, handles manual retries, and probes TCP connectivity for automatic recovery after network loss.
 - `package/contents/ui/LyricBackend.qml`: Manages the local `WebSocketServer`, normalizes word/line timings, runs the 60 FPS interpolation clock, and dispatches player controls.
 - `package/contents/ui/SpicyWordLine.qml`: Renders left-to-right clipped sweep fills, kinetic lift, and lazy GPU glow on the active word.
 - `package/contents/ui/CompactRepresentation.qml` & `FullRepresentation.qml`: Taskbar pill and concert view popup.

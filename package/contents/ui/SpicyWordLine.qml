@@ -10,9 +10,10 @@ Item {
     property bool isPastLine: false
     property int fontSize: 16
     property int fontWeight: Font.DemiBold
+    property string fontFamily: "Noto Sans"
     property color baseColor: Qt.rgba(1, 1, 1, 0.36)
     property color litColor: "#ffffff"
-    property color accentColor: "#1ed760"
+    property color accentColor: "#22e58b"
     property bool singleLine: false
     property real maxWidth: 380
     property bool enableGlow: true
@@ -29,6 +30,7 @@ Item {
         id: sharedSpaceMetric
         visible: false
         text: " "
+        font.family: root.fontFamily
         font.pixelSize: root.fontSize
         font.weight: root.fontWeight
     }
@@ -65,7 +67,6 @@ Item {
                 return;
             }
         }
-        // If between words on the active line, anchor to the last lit word
         for (let j = children.length - 1; j >= 0; j--) {
             const c = children[j];
             if (c && c.progress !== undefined && c.progress > 0) {
@@ -91,30 +92,47 @@ Item {
 
             readonly property real progress: root.wordProgress(modelData)
             readonly property bool isSingingNow: root.lineActive && progress > 0.001 && progress < 0.999
+            readonly property bool isLit: progress >= 0.999
 
             width: baseLabel.implicitWidth + (modelData.hasSpaceAfter ? sharedSpaceMetric.implicitWidth : 0)
             height: baseLabel.implicitHeight
 
-            y: isSingingNow ? (root.singleLine ? -0.8 : -1.5) : 0
-            scale: isSingingNow ? (root.singleLine ? 1.035 : 1.05) : 1.0
+            // Cheerful kinetic bounce + lift on active word
+            y: isSingingNow ? (root.singleLine ? -1.8 : -2.8) : 0
+            scale: isSingingNow ? (root.singleLine ? 1.07 : 1.09) : 1.0
             transformOrigin: Item.Center
 
             Behavior on y {
-                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 210; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
             }
             Behavior on scale {
-                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 210; easing.type: Easing.OutBack; easing.overshoot: 1.4 }
             }
 
-            // Use Qt SDF text rendering (default) so subpixel sweep/scale/pan stay silky-smooth
+            // Lightweight SDF glow halo (zero extra render targets)
+            Text {
+                visible: root.enableGlow && root.lineActive && (wordItem.isSingingNow || wordItem.isLit)
+                text: wordItem.modelData.text
+                font.family: root.fontFamily
+                font.pixelSize: root.fontSize
+                font.weight: root.fontWeight
+                color: root.accentColor
+                scale: wordItem.isSingingNow ? 1.05 : 1.01
+                opacity: wordItem.isSingingNow ? 0.55 : (wordItem.isLit ? 0.18 : 0.0)
+                Behavior on opacity { NumberAnimation { duration: 160 } }
+            }
+
+            // Unlit base word
             Text {
                 id: baseLabel
                 text: wordItem.modelData.text
+                font.family: root.fontFamily
                 font.pixelSize: root.fontSize
                 font.weight: root.fontWeight
                 color: root.baseColor
             }
 
+            // Left-to-right karaoke fill sweep
             Item {
                 id: sweepClip
                 clip: true
@@ -124,27 +142,28 @@ Item {
                 Text {
                     id: litLabel
                     text: wordItem.modelData.text
+                    font.family: root.fontFamily
                     font.pixelSize: root.fontSize
                     font.weight: root.fontWeight
                     color: wordItem.isSingingNow
-                        ? Qt.tint(root.litColor, Qt.rgba(root.accentColor.r, root.accentColor.g, root.accentColor.b, 0.20))
+                        ? Qt.lighter(root.accentColor, 1.45)
                         : root.litColor
                 }
             }
 
-            // Soft aura only in popup (not taskbar), fading via opacity with no mid-word Loader churn
+            // Extra radiant bloom on active word in concert popup
             MultiEffect {
                 visible: root.enableGlow && root.lineActive && !root.singleLine
                 anchors.fill: sweepClip
                 source: sweepClip
-                opacity: wordItem.isSingingNow ? 0.72 : 0.0
+                opacity: wordItem.isSingingNow ? 0.92 : 0.0
                 shadowEnabled: true
                 shadowColor: root.accentColor
-                shadowBlur: 0.8
+                shadowBlur: 1.0
                 shadowHorizontalOffset: 0
                 shadowVerticalOffset: 0
                 Behavior on opacity {
-                    NumberAnimation { duration: 180 }
+                    NumberAnimation { duration: 160 }
                 }
             }
         }

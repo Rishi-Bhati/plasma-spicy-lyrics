@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Effects
 import org.kde.kirigami as Kirigami
 import org.kde.plasma.plasmoid
 
@@ -8,8 +9,8 @@ Item {
 
     required property var backend
     required property var mainRoot
-    property color accentColor: "#1ed760"
-    property color dominantColor: "#182026"
+    property color accentColor: "#22e58b"
+    property color dominantColor: "#141920"
 
     readonly property bool isIdle: !backend.hasTrack
     readonly property bool shouldHide: Plasmoid.configuration.hideWhenIdle && isIdle
@@ -49,13 +50,33 @@ Item {
         }
     }
 
-    // Pure lyrics directly on the panel (no pill, no border, no thumbnail)
+    // Soft left/right alpha gradient mask so overflowing lines fade cleanly instead of slicing letters
+    Item {
+        id: edgeFadeMask
+        anchors.fill: lyricViewport
+        visible: false
+        layer.enabled: true
+
+        Rectangle {
+            anchors.fill: parent
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "transparent" }
+                GradientStop { position: 0.06; color: "white" }
+                GradientStop { position: 0.94; color: "white" }
+                GradientStop { position: 1.0; color: "transparent" }
+            }
+        }
+    }
+
     Item {
         id: lyricViewport
         anchors.fill: parent
-        anchors.leftMargin: 6
-        anchors.rightMargin: 6
+        anchors.leftMargin: 8
+        anchors.rightMargin: 8
         clip: true
+        visible: false
+        layer.enabled: true
 
         Item {
             id: lineSlideContainer
@@ -66,27 +87,26 @@ Item {
                 NumberAnimation {
                     target: lineSlideContainer
                     property: "opacity"
-                    from: 0.35
+                    from: 0.30
                     to: 1.0
-                    duration: 180
+                    duration: 190
                     easing.type: Easing.OutCubic
                 }
                 NumberAnimation {
                     target: lineSlideContainer
                     property: "y"
-                    from: 4
+                    from: 5
                     to: 0
-                    duration: 180
+                    duration: 190
                     easing.type: Easing.OutCubic
                 }
             }
 
-            // Word-by-word synced lyric line
             Item {
                 id: wordTrackWrapper
                 visible: root.showWordLyrics
                 anchors.verticalCenter: parent.verticalCenter
-                height: wordLine.contentHeight
+                height: wordLine.contentHeight + 8
                 width: wordLine.contentWidth
 
                 property real targetPanX: {
@@ -109,21 +129,22 @@ Item {
 
                 SpicyWordLine {
                     id: wordLine
+                    anchors.verticalCenter: parent.verticalCenter
                     tokens: root.currentLine ? root.currentLine.tokens : []
                     displayPosNs: backend.displayPosNs
                     lineActive: true
                     isPastLine: false
                     singleLine: true
+                    fontFamily: "Noto Sans"
                     fontSize: root.fontSizeCfg
-                    fontWeight: Font.DemiBold
+                    fontWeight: Font.Bold
                     baseColor: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.36)
                     litColor: Kirigami.Theme.textColor
                     accentColor: root.accentColor
-                    enableGlow: false
+                    enableGlow: true
                 }
             }
 
-            // Minimal fallback text for intro/interlude/no-lyrics/idle
             Row {
                 visible: !root.showWordLyrics
                 anchors.centerIn: parent
@@ -156,9 +177,10 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     width: Math.min(implicitWidth, Math.max(40, lyricViewport.width - (backend.alt === "music" ? 26 : 0)))
                     elide: Text.ElideRight
+                    font.family: "Noto Sans"
                     font.pixelSize: root.fontSizeCfg
-                    font.weight: Font.Medium
-                    color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, backend.hasTrack ? 0.85 : 0.55)
+                    font.weight: Font.DemiBold
+                    color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, backend.hasTrack ? 0.88 : 0.55)
                     text: {
                         if (!backend.hasTrack) {
                             return "♪ Lyrics";
@@ -174,5 +196,12 @@ Item {
                 }
             }
         }
+    }
+
+    MultiEffect {
+        anchors.fill: lyricViewport
+        source: lyricViewport
+        maskEnabled: true
+        maskSource: edgeFadeMask
     }
 }

@@ -302,7 +302,7 @@ Item {
     }
 
     FrameAnimation {
-        running: root.isPlaying && root.animationNeeded
+        running: root.isPlaying && root.animationNeeded && (root.alt === "lyric" || root.alt === "music")
         onTriggered: {
             // Smooth monotonic PLL sync: gently adjust playback rate to stay locked to serverPosNs without jumps
             const driftSec = (root.serverPosNs - root.displayPosNs) / 1000000000;
