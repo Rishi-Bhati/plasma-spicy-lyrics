@@ -50,22 +50,24 @@ PlasmoidItem {
         ? imageColors.dominant
         : "#182026"
 
+    readonly property alias backend: lyricBackend
+
     LyricBackend {
-        id: backend
+        id: lyricBackend
         players: Plasmoid.configuration.players
         profanityFilter: Plasmoid.configuration.profanityFilter
-        animationNeeded: main.expanded || !Plasmoid.configuration.hideWhenIdle || backend.hasTrack
+        animationNeeded: main.expanded || !Plasmoid.configuration.hideWhenIdle || lyricBackend.hasTrack
     }
 
     compactRepresentation: CompactRepresentation {
-        backend: backend
+        backend: main.backend
         mainRoot: main
         accentColor: main.effectiveAccent
         dominantColor: main.effectiveDominant
     }
 
     fullRepresentation: FullRepresentation {
-        backend: backend
+        backend: main.backend
         accentColor: main.effectiveAccent
         dominantColor: main.effectiveDominant
     }
