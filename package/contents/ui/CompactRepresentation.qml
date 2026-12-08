@@ -27,9 +27,10 @@ Item {
         const next = lines[idx + 1];
         const cur = idx >= 0 ? lines[idx] : null;
         const curTokens = cur ? cur.tokens : [];
-        const lastStarted = !cur || !curTokens || curTokens.length === 0
-            || backend.displayPosNs >= curTokens[curTokens.length - 1].startNs;
-        return (lastStarted && backend.displayPosNs >= next.timeNs - 300000000) ? idx + 1 : idx;
+        const lastTok = (curTokens && curTokens.length > 0) ? curTokens[curTokens.length - 1] : null;
+        const lastStarted = !lastTok
+            || backend.displayPosNs >= Math.max(lastTok.startNs, lastTok.endNs - 120000000);
+        return (lastStarted && backend.displayPosNs >= next.timeNs - 140000000) ? idx + 1 : idx;
     }
     readonly property var currentLine: (shownLineIndex >= 0 && shownLineIndex < backend.lines.length)
         ? backend.lines[shownLineIndex]

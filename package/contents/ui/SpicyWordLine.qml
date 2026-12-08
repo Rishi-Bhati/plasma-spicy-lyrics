@@ -37,7 +37,7 @@ Item {
     property real motion: 1.0        // multiplier for lift / swell amplitude
 
     // Motion tuning (font-relative where it matters)
-    readonly property real sweepEdge: 2.4    // softness of the light front, in letters
+    readonly property real sweepEdge: 1.6    // softness of the light front, in letters
     readonly property real waveWidth: 3.5     // how many letters move together
     readonly property real restLift: 0.02     // em a sung letter stays raised
     readonly property real peakLift: 0.05     // em of extra float while singing
@@ -45,7 +45,7 @@ Item {
     readonly property double minWaveNs: 700000000
     readonly property double glowAttackNs: 280000000
     readonly property double glowReleaseNs: 1100000000
-    readonly property double maxTailNs: 220000000 // how far the light may glide into a pause
+    readonly property double maxTailNs: 120000000 // how far the light may glide into a pause
 
     property real activeWordX: 0
     property real activeWordWidth: 0
@@ -111,11 +111,10 @@ Item {
         const t = clamp01(x);
         return t * t * (3 - 2 * t);
     }
-    // Calm glide: steady pace for most of the word, then eases to a stop (C1, zero end speed).
-    // No fast start like an ease-out, no slow start like an ease-in-out.
+    // Calm glide: steady pace across the word, then gently settles at the end (C1, zero end speed).
     function glide(x) {
         const p = clamp01(x);
-        return p < 0.6 ? 1.25 * p : 1 - 1.5625 * (1 - p) * (1 - p);
+        return p < 0.78 ? 1.1236 * p : 1 - 2.5536 * (1 - p) * (1 - p);
     }
     // Soft swell: 0 -> 1 (at ~0.4) -> 0, zero slope at both ends (spring-like settle)
     function swell(a) {
@@ -159,7 +158,7 @@ Item {
             // Let the light settle a little into the following pause instead of halting
             // exactly on the word end.
             const nextStart = (i + 1 < toks.length) ? Number(toks[i + 1].startNs || endNs) : endNs + root.maxTailNs;
-            const tailNs = Math.max(0, Math.min(nextStart - endNs, (endNs - startNs) * 0.3, root.maxTailNs));
+            const tailNs = Math.max(0, Math.min(nextStart - endNs, (endNs - startNs) * 0.2, root.maxTailNs));
             out.push({
                 text: text,
                 startNs: startNs,
@@ -231,8 +230,8 @@ Item {
             readonly property real progress: root.clamp01(t / sweepDur)
             readonly property real eased: root.glide(progress)
             // Light front (centre of the soft edge) and motion wave, both measured in letters.
-            // The front starts half an edge before the word so the first letter lights on time.
-            readonly property real sweep: eased * (n + root.sweepEdge) - root.sweepEdge * 0.5
+            // Starts just before letter 0 and reaches letter n-1 cleanly at progress = 1.
+            readonly property real sweep: eased * (n - 1 + root.sweepEdge) - root.sweepEdge * 0.5
             readonly property real wave: root.glide(t / waveDur) * (n - 1 + root.waveWidth)
             // Long, held words get a bigger float (Beautiful Lyrics "emphasis")
             readonly property real amp: root.motion * (0.55 + 0.45 * root.clamp01((dur - 250000000) / 900000000))

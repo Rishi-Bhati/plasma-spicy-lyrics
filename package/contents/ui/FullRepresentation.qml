@@ -195,11 +195,14 @@ Item {
                         font.letterSpacing: 0.6
                         color: backend.offline ? "#fca5a5" : Qt.rgba(1, 1, 1, 0.85)
                         text: {
-                            if (!backend.hasTrack) return "";
+                            if (!backend.hasTrack) {
+                                return backend.spotifyAuthNeeded ? "AUTH" : "";
+                            }
                             if (backend.offline) return "OFFLINE";
                             if (backend.retrying || backend.alt === "getting") return "SYNCING";
                             if (backend.alt === "no_lyric") return "NO LYRICS";
-                            return backend.hasWordSync ? "WORD" : "LINE";
+                            const mode = backend.hasWordSync ? "WORD" : "LINE";
+                            return backend.activeSource === "spotify" ? ("SPOTIFY • " + mode) : mode;
                         }
                     }
 
@@ -410,7 +413,11 @@ Item {
                         font.pixelSize: 13
                         font.weight: Font.DemiBold
                         text: {
-                            if (!backend.hasTrack) return i18n("Play a song to see synced lyrics");
+                            if (!backend.hasTrack) {
+                                return backend.spotifyAuthNeeded
+                                    ? i18n("Spotify Direct enabled — click Authorize Spotify in Widget Settings")
+                                    : i18n("Play a song to see synced lyrics");
+                            }
                             if (backend.offline) return i18n("Network lost — retrying automatically when reconnected");
                             if (backend.retrying || backend.alt === "getting") return i18n("Fetching synced lyrics…");
                             return i18n("No synced lyrics available yet");

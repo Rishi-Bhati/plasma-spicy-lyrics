@@ -23,5 +23,17 @@
     <entry name="hideWhenIdle" type="Bool">
       <default>false</default>
     </entry>
+    <entry name="spotifyEnabled" type="Bool">
+      <default>false</default>
+    </entry>
+    <entry name="spotifyClientId" type="String">
+      <default></default>
+    </entry>
+    <entry name="spotifyClientSecret" type="String">
+      <default></default>
+    </entry>
+    <entry name="spotifyRedirectUri" type="String">
+      <default>http://127.0.0.1:8898/login</default>
+    </entry>
   </group>
 </kcfg>
