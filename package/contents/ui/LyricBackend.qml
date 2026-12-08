@@ -356,10 +356,17 @@ Item {
     }
 
     function handleTick(msg, sourceName) {
+        const prevMprisId = root.mprisState.trackId;
+        const prevMprisStatus = root.mprisState.status;
         if (sourceName === "spotify") {
             updateSourceState(root.spotifyState, msg);
         } else {
             updateSourceState(root.mprisState, msg);
+            if (root.spotifyEnabled && root.spotifyClientId.trim() !== ""
+                && isSpotifyMprisPlayer(root.mprisState.player)
+                && (root.mprisState.trackId !== prevMprisId || root.mprisState.status !== prevMprisStatus)) {
+                sendSpotifyCmd("poll", 0);
+            }
         }
         const chosen = chooseActiveSource();
         if (chosen === sourceName || chosen !== root.activeSource) {
