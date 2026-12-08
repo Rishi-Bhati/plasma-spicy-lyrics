@@ -34,6 +34,7 @@ PlasmoidItem {
     readonly property color effectiveAccent: "#ffffff"
     readonly property color effectiveDominant: "#14161b"
     readonly property alias backend: lyricBackend
+    property bool cinemaOpen: false
 
     LyricBackend {
         id: lyricBackend
@@ -46,7 +47,16 @@ PlasmoidItem {
         spotifyRedirectUri: Plasmoid.configuration.spotifyRedirectUri
         saveLyrics: Plasmoid.configuration.saveLyrics
         lyricsSaveDir: Plasmoid.configuration.lyricsSaveDir
-        animationNeeded: main.expanded || !Plasmoid.configuration.hideWhenIdle || lyricBackend.hasTrack
+        animationNeeded: main.expanded || main.cinemaOpen || !Plasmoid.configuration.hideWhenIdle || lyricBackend.hasTrack
+    }
+
+    Loader {
+        id: cinemaLoader
+        active: main.cinemaOpen
+        sourceComponent: CinemaWindow {
+            backend: main.backend
+            mainRoot: main
+        }
     }
 
     compactRepresentation: CompactRepresentation {
@@ -58,6 +68,7 @@ PlasmoidItem {
 
     fullRepresentation: FullRepresentation {
         backend: main.backend
+        mainRoot: main
         accentColor: main.effectiveAccent
         dominantColor: main.effectiveDominant
     }

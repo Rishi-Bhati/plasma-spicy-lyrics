@@ -9,6 +9,7 @@ Item {
     id: root
 
     required property var backend
+    property var mainRoot: null
     property color accentColor: "#22e58b"
     property color dominantColor: "#141920"
 
@@ -249,6 +250,41 @@ Item {
 
                         ToolTip.visible: retryIconMouse.containsMouse
                         ToolTip.text: i18n("Retry lyric sync")
+                        ToolTip.delay: 400
+                    }
+
+                    Rectangle {
+                        id: cinemaBtn
+                        visible: root.mainRoot !== null
+                        width: 24
+                        height: 24
+                        radius: 12
+                        color: Qt.rgba(1, 1, 1, cinemaMouse.containsMouse ? 0.16 : 0.06)
+                        Behavior on color { ColorAnimation { duration: 120 } }
+
+                        Kirigami.Icon {
+                            anchors.centerIn: parent
+                            width: 14
+                            height: 14
+                            source: "view-fullscreen"
+                            color: "#ffffff"
+                        }
+
+                        MouseArea {
+                            id: cinemaMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (root.mainRoot) {
+                                    root.mainRoot.expanded = false;
+                                    root.mainRoot.cinemaOpen = true;
+                                }
+                            }
+                        }
+
+                        ToolTip.visible: cinemaMouse.containsMouse
+                        ToolTip.text: i18n("Cinema Mode")
                         ToolTip.delay: 400
                     }
                 }

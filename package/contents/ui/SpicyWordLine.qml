@@ -181,6 +181,9 @@ Item {
     }
 
     function updateActiveBounds() {
+        if (typeof container !== "function") {
+            return;
+        }
         const rep = container();
         if (!rep || rep.count === 0) {
             return;
@@ -194,6 +197,9 @@ Item {
     }
 
     function updateCenters() {
+        if (typeof container !== "function") {
+            return;
+        }
         const rep = container();
         const out = [];
         for (let i = 0; rep && i < rep.count; i++) {
