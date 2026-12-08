@@ -44,6 +44,8 @@ PlasmoidItem {
         spotifyClientId: Plasmoid.configuration.spotifyClientId
         spotifyClientSecret: Plasmoid.configuration.spotifyClientSecret
         spotifyRedirectUri: Plasmoid.configuration.spotifyRedirectUri
+        saveLyrics: Plasmoid.configuration.saveLyrics
+        lyricsSaveDir: Plasmoid.configuration.lyricsSaveDir
         animationNeeded: main.expanded || !Plasmoid.configuration.hideWhenIdle || lyricBackend.hasTrack
     }
 

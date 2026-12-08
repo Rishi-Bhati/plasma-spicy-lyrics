@@ -185,7 +185,7 @@ Item {
                         height: 6
                         radius: 3
                         visible: backend.hasTrack
-                        color: backend.offline ? "#f87171" : "#ffffff"
+                        color: (backend.offline && backend.lines.length === 0) ? "#f87171" : "#ffffff"
                     }
 
                     Text {
@@ -193,15 +193,19 @@ Item {
                         font.pixelSize: 9
                         font.weight: Font.Bold
                         font.letterSpacing: 0.6
-                        color: backend.offline ? "#fca5a5" : Qt.rgba(1, 1, 1, 0.85)
+                        color: (backend.offline && backend.lines.length === 0) ? "#fca5a5" : Qt.rgba(1, 1, 1, 0.85)
                         text: {
                             if (!backend.hasTrack) {
                                 return backend.spotifyAuthNeeded ? "AUTH" : "";
                             }
-                            if (backend.offline) return "OFFLINE";
                             if (backend.retrying || backend.alt === "getting") return "SYNCING";
-                            if (backend.alt === "no_lyric") return "NO LYRICS";
-                            const mode = backend.hasWordSync ? "WORD" : "LINE";
+                            if (backend.lines.length === 0) {
+                                if (backend.offline) return "OFFLINE";
+                                if (backend.alt === "no_lyric") return "NO LYRICS";
+                            }
+                            let mode = backend.hasWordSync ? "WORD" : "LINE";
+                            if (backend.fromStore) mode = "SAVED • " + mode;
+                            if (backend.offline) mode = "OFFLINE • " + mode;
                             return backend.activeSource === "spotify" ? ("SPOTIFY • " + mode) : mode;
                         }
                     }
@@ -418,7 +422,7 @@ Item {
                                     ? i18n("Spotify Direct enabled — click Authorize Spotify in Widget Settings")
                                     : i18n("Play a song to see synced lyrics");
                             }
-                            if (backend.offline) return i18n("Network lost — retrying automatically when reconnected");
+                            if (backend.offline) return i18n("Offline and no saved lyrics for this song — retrying automatically when reconnected");
                             if (backend.retrying || backend.alt === "getting") return i18n("Fetching synced lyrics…");
                             return i18n("No synced lyrics available yet");
                         }

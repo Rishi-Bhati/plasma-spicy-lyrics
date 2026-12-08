@@ -35,5 +35,13 @@
     <entry name="spotifyRedirectUri" type="String">
       <default>http://127.0.0.1:8898/login</default>
     </entry>
+    <entry name="saveLyrics" type="Bool">
+      <label>Save lyrics locally for offline playback</label>
+      <default>true</default>
+    </entry>
+    <entry name="lyricsSaveDir" type="String">
+      <label>Folder where saved lyrics are stored</label>
+      <default>~/.local/share/plasma-spicy-lyrics/lyrics</default>
+    </entry>
   </group>
 </kcfg>

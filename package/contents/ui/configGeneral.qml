@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kcmutils as KCM
@@ -17,6 +18,14 @@ KCM.SimpleKCM {
     property alias cfg_spotifyClientId: spotifyClientIdField.text
     property alias cfg_spotifyClientSecret: spotifyClientSecretField.text
     property alias cfg_spotifyRedirectUri: spotifyRedirectField.text
+    property alias cfg_saveLyrics: saveLyricsCheck.checked
+    property alias cfg_lyricsSaveDir: lyricsDirField.text
+
+    readonly property string defaultLyricsDir: "~/.local/share/plasma-spicy-lyrics/lyrics"
+    readonly property string storeScriptPath: Qt.resolvedUrl("tools/lyricsStore.py").toString().replace(/^file:\/\//, "")
+    property string lyricsStoreInfo: ""
+    property string lyricsResolvedDir: ""
+    property int statsSeq: 0
 
     property string spotifyAuthState: ""
     property bool spotifyAuthBusy: false
@@ -53,7 +62,51 @@ KCM.SimpleKCM {
         );
     }
 
-    Component.onCompleted: checkSpotifyAuth()
+    Component.onCompleted: {
+        checkSpotifyAuth();
+        refreshLyricsStats();
+    }
+
+    function effectiveLyricsDir() {
+        const d = lyricsDirField.text.trim();
+        return d !== "" ? d : defaultLyricsDir;
+    }
+
+    // Creates the folder if needed and reports the resolved path + saved-track count.
+    function refreshLyricsStats() {
+        statsSeq += 1;
+        statsRunner.run("python3 " + shellQuote(storeScriptPath) + " stats --dir " + shellQuote(effectiveLyricsDir())
+            + " --tag " + statsSeq);
+    }
+
+    RunCommand {
+        id: statsRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout, stderr) {
+            try {
+                const res = JSON.parse(String(stdout || "").trim());
+                if (res.error) {
+                    root.lyricsStoreInfo = i18n("Cannot use this folder: %1", res.error);
+                    root.lyricsResolvedDir = "";
+                    return;
+                }
+                root.lyricsResolvedDir = String(res.dir || "");
+                root.lyricsStoreInfo = i18np("%1 saved track", "%1 saved tracks", Number(res.count || 0));
+            } catch (e) {
+                root.lyricsStoreInfo = "";
+            }
+        }
+    }
+
+    FolderDialog {
+        id: lyricsDirDialog
+        title: i18n("Choose a folder for saved lyrics")
+        currentFolder: root.lyricsResolvedDir !== "" ? "file://" + root.lyricsResolvedDir : ""
+        onAccepted: {
+            const url = selectedFolder.toString();
+            lyricsDirField.text = decodeURIComponent(url.replace(/^file:\/\//, ""));
+            root.refreshLyricsStats();
+        }
+    }
 
     RunCommand {
         id: statusRunner
@@ -134,6 +187,61 @@ KCM.SimpleKCM {
             id: hideWhenIdleCheck
             Kirigami.FormData.label: i18n("Behavior:")
             text: i18n("Hide taskbar widget when no player is active")
+        }
+
+        Kirigami.Separator {
+            Kirigami.FormData.isSection: true
+            Kirigami.FormData.label: i18n("Offline Lyrics")
+        }
+
+        CheckBox {
+            id: saveLyricsCheck
+            Kirigami.FormData.label: i18n("Local lyrics:")
+            text: i18n("Save lyrics locally for offline playback")
+        }
+
+        RowLayout {
+            Kirigami.FormData.label: i18n("Lyrics folder:")
+            Layout.fillWidth: true
+            enabled: saveLyricsCheck.checked
+            spacing: 6
+
+            TextField {
+                id: lyricsDirField
+                Layout.fillWidth: true
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 14
+                placeholderText: root.defaultLyricsDir
+                onEditingFinished: root.refreshLyricsStats()
+            }
+
+            Button {
+                icon.name: "document-open-folder"
+                text: i18n("Browse…")
+                onClicked: lyricsDirDialog.open()
+            }
+
+            Button {
+                icon.name: "folder-open"
+                text: i18n("Open Folder")
+                onClicked: {
+                    if (root.lyricsResolvedDir !== "") {
+                        Qt.openUrlExternally("file://" + root.lyricsResolvedDir);
+                    } else {
+                        root.refreshLyricsStats();
+                    }
+                }
+            }
+        }
+
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.75
+            text: {
+                const info = root.lyricsStoreInfo !== "" ? root.lyricsStoreInfo + " — " : "";
+                return info + i18n("Lyrics are saved as \"Artist - Title.lrc\" (plus exact word timing in .sync/) and are loaded from here first, even with no internet. Retry Sync refetches online and updates the saved copy.");
+            }
         }
 
         Kirigami.Separator {

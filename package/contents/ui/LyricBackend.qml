@@ -16,9 +16,15 @@ Item {
     property string spotifyClientSecret: ""
     property string spotifyRedirectUri: "http://127.0.0.1:8898/login"
 
+    // Local lyric store ("Save lyrics locally for offline playback")
+    property bool saveLyrics: true
+    property string lyricsSaveDir: "~/.local/share/plasma-spicy-lyrics/lyrics"
+    readonly property string effectiveSaveDir: saveLyrics ? (lyricsSaveDir.trim() !== "" ? lyricsSaveDir.trim() : "~/.local/share/plasma-spicy-lyrics/lyrics") : ""
+
     readonly property string waybarLyricCmd: "$(command -v waybar-lyric || printf '%s' \"$HOME/.local/bin/waybar-lyric\")"
     readonly property string bridgePath: Qt.resolvedUrl("tools/lyricBridge").toString().replace(/^file:\/\//, "")
     readonly property string spotifyScriptPath: Qt.resolvedUrl("tools/spotifyDirect.py").toString().replace(/^file:\/\//, "")
+    readonly property string storeScriptPath: Qt.resolvedUrl("tools/lyricsStore.py").toString().replace(/^file:\/\//, "")
 
     property bool connected: false
     property bool offline: false
@@ -48,6 +54,22 @@ Item {
     property double displayPosNs: 0
     property string fallbackText: ""
     property bool hasWordSync: false
+    property bool fromStore: false // lyrics shown come from the local saved copy
+    property string positionSource: "mpris" // "mpris" | "spotify" (where the clock comes from)
+
+    // MPRIS-side local store state (Spotify Direct handles its own store in spotifyDirect.py)
+    property var mprisLocal: ({ trackId: "", status: "idle", lines: [], hasWordSync: false })
+    property string mprisBypassTrackId: "" // Retry Sync: ignore the saved copy for this track
+    property string mprisSaveRequestedFor: ""
+    property var pendingStoreCmds: ({})
+    property int cmdSeq: 0
+    property string statusHoldValue: ""
+    property double statusHoldUntilMs: 0
+    property int lastSpotifySeekMs: 0
+    // Player paused from the widget. When it pauses, waybar-lyric may switch to another (paused)
+    // player such as a browser tab; Play must resume the one we paused, not that one.
+    property string lastPausedPlayer: ""
+    property double lastPausedAtMs: 0
 
     property var lines: []
     property int activeLineIndex: -1
@@ -76,6 +98,13 @@ Item {
             fallbackText: "",
             lines: [],
             hasWordSync: false,
+            srcLines: [],
+            srcHasWordSync: false,
+            fromStore: false,
+            rawPosNs: -1,
+            artists: [],
+            url: "",
+            spotifyId: "",
             authNeeded: false
         };
     }
@@ -226,7 +255,24 @@ Item {
         return ans;
     }
 
-    function updateSourceState(st, msg) {
+    function spotifyIdFrom(value) {
+        const m = String(value || "").match(/(?:spotify:track:|open\.spotify\.com\/track\/|spotify-direct-)([A-Za-z0-9]{22})/);
+        return m ? m[1] : "";
+    }
+
+    function normTitle(s) {
+        return String(s || "").toLowerCase()
+            .replace(/\s+[-–—]\s+.*$/, "")
+            .replace(/\s*[\(\[][^\)\]]*[\)\]]/g, "")
+            .replace(/[^\w\u00C0-\uFFFF]+/g, " ")
+            .trim();
+    }
+
+    function mprisPlayerName(playerName) {
+        return String(playerName || "").replace(/^org\.mpris\.MediaPlayer2\./, "");
+    }
+
+    function updateSourceState(st, msg, isMpris) {
         const newId = String(msg.id || "");
         const newAlt = String(msg.alt || "");
         const info = msg.info || {};
@@ -238,6 +284,9 @@ Item {
             st.title = "";
             st.artist = "";
             st.artistsDisplay = "";
+            st.artists = [];
+            st.url = "";
+            st.spotifyId = "";
             st.album = "";
             st.coverUrl = "";
             st.status = "Stopped";
@@ -246,13 +295,18 @@ Item {
             st.lengthNs = 0;
             st.serverPosNs = 0;
             st.serverStampMs = Date.now();
+            st.rawPosNs = -1;
             st.lines = [];
             st.hasWordSync = false;
+            st.srcLines = [];
+            st.srcHasWordSync = false;
+            st.fromStore = false;
             st.fallbackText = "";
-            return;
+            return false;
         }
 
         const trackChanged = (newId !== st.trackId);
+        const prevStatus = st.status;
         st.trackId = newId;
         st.player = String(msg.player || info.player || "");
         st.alt = newAlt;
@@ -263,23 +317,179 @@ Item {
             st.title = String(info.title || "");
             st.artist = String(info.artist || "");
             const artistList = Array.isArray(info.artists) ? info.artists : [];
+            st.artists = artistList;
             st.artistsDisplay = artistList.length > 0 ? artistList.join(", ") : st.artist;
             st.album = String(info.album || "");
             st.coverUrl = String(info.cover || "");
+            st.url = String(info.url || "");
+            st.spotifyId = String(info.spotifyId || "") || spotifyIdFrom(st.url);
             st.status = String(info.status || "Stopped");
             st.lengthNs = Number(info.length || 0);
-            st.serverPosNs = Number(info.position || 0);
-            st.serverStampMs = Date.now();
+
+            // Clock anchor. Some MPRIS players (spotifast) only refresh Position about once a
+            // second, so a repeated raw value is a stale reading, not "the song is here now".
+            // Re-anchoring on it would pull the clock up to ~1s behind the audio. Keep the
+            // previous anchor until the raw value actually moves (or the status/track changes).
+            const rawPos = Number(info.position || 0);
+            const now = Date.now();
+            let reanchor = true;
+            if (isMpris && !trackChanged && st.status === "Playing" && prevStatus === "Playing"
+                && rawPos === st.rawPosNs) {
+                const expected = st.serverPosNs + (now - st.serverStampMs) * 1000000;
+                if (expected - rawPos >= 0 && expected - rawPos < 1600000000) {
+                    reanchor = false;
+                }
+            }
+            st.rawPosNs = rawPos;
+            if (reanchor) {
+                st.serverPosNs = rawPos;
+                st.serverStampMs = now;
+            }
         }
 
         if (Array.isArray(msg.lines)) {
             const norm = normalizeLines(msg.lines, st.lengthNs);
-            st.lines = norm.lines;
-            st.hasWordSync = norm.hasWordSync;
-        } else if (trackChanged && (newAlt === "getting" || newAlt === "no_lyric")) {
-            st.lines = [];
-            st.hasWordSync = false;
+            st.srcLines = norm.lines;
+            st.srcHasWordSync = norm.hasWordSync;
+        } else if (trackChanged) {
+            st.srcLines = [];
+            st.srcHasWordSync = false;
         }
+
+        if (isMpris) {
+            resolveMprisLines(st);
+        } else {
+            st.lines = st.srcLines;
+            st.hasWordSync = st.srcHasWordSync;
+            st.fromStore = Boolean(msg.fromStore);
+        }
+        return trackChanged;
+    }
+
+    // Saved lyrics win over whatever waybar-lyric reports ("getting", "no_lyric", offline...),
+    // unless the user hit Retry Sync for this track.
+    function resolveMprisLines(st) {
+        const loc = root.mprisLocal;
+        const useLocal = root.saveLyrics && st.trackId !== "" && loc.trackId === st.trackId
+            && loc.status === "found" && root.mprisBypassTrackId !== st.trackId;
+        if (useLocal) {
+            st.lines = loc.lines;
+            st.hasWordSync = loc.hasWordSync;
+            st.fromStore = true;
+            if (st.alt === "getting" || st.alt === "no_lyric" || st.alt === "") {
+                st.alt = st.status === "Playing" ? "lyric" : "paused";
+            }
+        } else {
+            st.lines = st.srcLines;
+            st.hasWordSync = st.srcHasWordSync;
+            st.fromStore = false;
+        }
+    }
+
+    function runStoreCmd(kind, trackId, args) {
+        root.cmdSeq += 1;
+        const cmd = "python3 " + shellQuote(storeScriptPath) + " " + args + " --tag " + shellQuote(trackId + "#" + root.cmdSeq);
+        const pend = root.pendingStoreCmds;
+        pend[cmd] = { kind: kind, trackId: trackId };
+        storeRunner.run(cmd);
+    }
+
+    function requestLocalLookup(st) {
+        if (!root.saveLyrics || st.trackId === "") {
+            root.mprisLocal = { trackId: st.trackId, status: "disabled", lines: [], hasWordSync: false };
+            return;
+        }
+        root.mprisLocal = { trackId: st.trackId, status: "pending", lines: [], hasWordSync: false };
+        runStoreCmd("lookup", st.trackId,
+            "lookup --dir " + shellQuote(root.effectiveSaveDir)
+            + " --title " + shellQuote(st.title)
+            + " --artist " + shellQuote(st.artist)
+            + " --artists " + shellQuote(JSON.stringify(st.artists || []))
+            + " --url " + shellQuote(st.url)
+            + " --duration-ms " + Math.round(st.lengthNs / 1000000));
+    }
+
+    // Persist lyrics waybar-lyric found for an MPRIS track (any player: spotifast, VLC, Brave...).
+    function maybeSaveMpris() {
+        const st = root.mprisState;
+        if (!root.saveLyrics || st.trackId === "" || st.srcLines.length === 0) {
+            return;
+        }
+        if (root.mprisSaveRequestedFor === st.trackId) {
+            return;
+        }
+        const loc = root.mprisLocal;
+        const bypass = root.mprisBypassTrackId === st.trackId;
+        if (!bypass && !(loc.trackId === st.trackId && loc.status === "missing")) {
+            return;
+        }
+        root.mprisSaveRequestedFor = st.trackId;
+        mprisSaveTimer.trackId = st.trackId;
+        mprisSaveTimer.force = bypass;
+        mprisSaveTimer.restart();
+    }
+
+    function handleStoreResult(cmd, stdout) {
+        const pend = root.pendingStoreCmds;
+        const req = pend[cmd];
+        delete pend[cmd];
+        if (!req) {
+            return;
+        }
+        let res = {};
+        try {
+            res = JSON.parse(String(stdout || "").trim() || "{}");
+        } catch (e) {
+            res = {};
+        }
+        const st = root.mprisState;
+        if (req.kind === "lookup") {
+            if (root.mprisLocal.trackId !== req.trackId) {
+                return;
+            }
+            if (res.found && Array.isArray(res.lines) && res.lines.length > 0) {
+                const norm = normalizeLines(res.lines, st.trackId === req.trackId ? st.lengthNs : 0);
+                root.mprisLocal = { trackId: req.trackId, status: "found", lines: norm.lines, hasWordSync: norm.hasWordSync };
+            } else {
+                root.mprisLocal = { trackId: req.trackId, status: "missing", lines: [], hasWordSync: false };
+            }
+            if (st.trackId === req.trackId) {
+                resolveMprisLines(st);
+                maybeSaveMpris();
+                applyActiveState(chooseActiveSource());
+            }
+        } else if (req.kind === "retry") {
+            if (st.trackId !== req.trackId) {
+                return;
+            }
+            if (res.online === false) {
+                // Offline: keep showing the saved copy instead of dropping it.
+                root.retrying = false;
+                root.offline = true;
+                return;
+            }
+            root.mprisBypassTrackId = req.trackId;
+            root.mprisSaveRequestedFor = "";
+            resolveMprisLines(st);
+            if (root.mprisSocket && root.mprisSocket.status === WebSocket.Open) {
+                root.mprisSocket.sendTextMessage(JSON.stringify({ type: "retry" }));
+            } else {
+                root.restartBridge();
+            }
+        }
+    }
+
+    // Spotify Direct and a local Spotify MPRIS client (spotifast/spotify) playing the same track.
+    function localSpotifyMatch() {
+        const sp = root.spotifyState;
+        const mp = root.mprisState;
+        if (sp.trackId === "" || mp.trackId === "" || !isSpotifyMprisPlayer(mp.player) || mp.status === "Stopped") {
+            return false;
+        }
+        if (sp.spotifyId !== "" && mp.spotifyId !== "") {
+            return sp.spotifyId === mp.spotifyId;
+        }
+        return normTitle(sp.title) !== "" && normTitle(sp.title) === normTitle(mp.title);
     }
 
     function chooseActiveSource() {
@@ -296,7 +506,7 @@ Item {
             if (!isSpotifyMprisPlayer(mp.player)) {
                 return "mpris";
             }
-            if (sp.authNeeded || root.spotifyPid === "") {
+            if (sp.authNeeded || root.spotifyPid === "" || sp.trackId === "") {
                 return "mpris";
             }
         }
@@ -316,11 +526,44 @@ Item {
         const sourceChanged = (sourceName !== root.activeSource);
         root.activeSource = sourceName;
         const st = (sourceName === "spotify") ? root.spotifyState : root.mprisState;
-        if (st.status === "Playing") {
+        const mp = root.mprisState;
+        const local = (sourceName === "spotify") && localSpotifyMatch();
+
+        // Clock + play state: when the track is playing on this machine (spotifast/spotify via
+        // MPRIS), follow the local audio rather than the Web API's progress_ms estimate.
+        const clock = local ? mp : st;
+        let status = local ? mp.status : st.status;
+        // Optimistic Play/Pause: keep the requested state until the source confirms it (the Web
+        // API can report the old state for a few seconds), then drop the hold.
+        if (Date.now() < root.statusHoldUntilMs) {
+            if (status === root.statusHoldValue) {
+                root.statusHoldUntilMs = 0;
+            } else {
+                status = root.statusHoldValue;
+            }
+        }
+        if (status === "Playing") {
             root.lastActiveSource = sourceName;
         }
+        root.positionSource = (sourceName === "spotify" && !local) ? "spotify" : "mpris";
 
         root.spotifyAuthNeeded = root.spotifyEnabled && root.spotifyClientId.trim() !== "" && root.spotifyState.authNeeded;
+
+        // Lyrics: Spotify Direct first; if it found none but waybar-lyric (or the local store)
+        // has them for the same local track, use those.
+        let lines = st.lines;
+        let hasWordSync = st.hasWordSync;
+        let fromStore = st.fromStore;
+        let alt = st.alt;
+        if (local && st.lines.length === 0 && st.alt !== "getting" && mp.lines.length > 0) {
+            lines = mp.lines;
+            hasWordSync = mp.hasWordSync;
+            fromStore = mp.fromStore;
+            alt = mp.alt;
+        }
+        if (lines.length > 0 && (alt === "lyric" || alt === "paused")) {
+            alt = status === "Playing" ? "lyric" : "paused";
+        }
 
         const trackChanged = sourceChanged || (st.trackId !== root.trackId);
         root.trackId = st.trackId;
@@ -329,28 +572,31 @@ Item {
         root.artistsDisplay = st.artistsDisplay;
         root.album = st.album;
         root.coverUrl = st.coverUrl;
-        root.status = st.status;
-        root.alt = st.alt;
-        if (st.alt !== "getting") {
+        root.status = status;
+        root.alt = alt;
+        if (alt !== "getting") {
             root.retrying = false;
         }
-        if (st.alt === "lyric") {
+        if (alt === "lyric" && !fromStore) {
             root.offline = false;
         }
         root.percentage = st.percentage;
         root.lengthNs = st.lengthNs;
         root.fallbackText = st.fallbackText;
-        root.hasWordSync = st.hasWordSync;
+        root.hasWordSync = hasWordSync;
+        root.fromStore = fromStore;
 
-        root.serverPosNs = st.serverPosNs;
-        root.serverStampMs = st.serverStampMs;
-        const target = st.serverPosNs + root.offsetNs;
-        if (trackChanged || st.status !== "Playing" || Math.abs(root.displayPosNs - target) > 400000000) {
+        root.serverPosNs = clock.serverPosNs;
+        root.serverStampMs = clock.serverStampMs;
+        const target = (status === "Playing")
+            ? clock.serverPosNs + (Date.now() - clock.serverStampMs) * 1000000 + root.offsetNs
+            : clock.serverPosNs + root.offsetNs;
+        if (trackChanged || status !== "Playing" || Math.abs(root.displayPosNs - target) > 400000000) {
             root.displayPosNs = target;
         }
 
-        if (root.lines !== st.lines) {
-            root.lines = st.lines;
+        if (root.lines !== lines) {
+            root.lines = lines;
         }
         root.activeLineIndex = computeActiveLineIndex(root.displayPosNs);
     }
@@ -359,9 +605,21 @@ Item {
         const prevMprisId = root.mprisState.trackId;
         const prevMprisStatus = root.mprisState.status;
         if (sourceName === "spotify") {
-            updateSourceState(root.spotifyState, msg);
+            updateSourceState(root.spotifyState, msg, false);
+            if (msg.offline === true) {
+                root.offline = true;
+            } else if (String(msg.id || "") !== "" && root.activeSource === "spotify") {
+                root.offline = false;
+            }
         } else {
-            updateSourceState(root.mprisState, msg);
+            const changed = updateSourceState(root.mprisState, msg, true);
+            if (changed) {
+                root.mprisBypassTrackId = "";
+                root.mprisSaveRequestedFor = "";
+                requestLocalLookup(root.mprisState);
+                resolveMprisLines(root.mprisState);
+            }
+            maybeSaveMpris();
             if (root.spotifyEnabled && root.spotifyClientId.trim() !== ""
                 && isSpotifyMprisPlayer(root.mprisState.player)
                 && (root.mprisState.trackId !== prevMprisId || root.mprisState.status !== prevMprisStatus)) {
@@ -369,7 +627,8 @@ Item {
             }
         }
         const chosen = chooseActiveSource();
-        if (chosen === sourceName || chosen !== root.activeSource) {
+        if (chosen === sourceName || chosen !== root.activeSource
+            || (chosen === "spotify" && sourceName === "mpris" && localSpotifyMatch())) {
             applyActiveState(chosen);
         }
     }
@@ -411,7 +670,8 @@ Item {
         const cmd = "python3 " + shellQuote(spotifyScriptPath)
             + " " + shellQuote(server.url.toString())
             + " " + shellQuote(cid)
-            + " " + shellQuote(root.spotifyClientSecret.trim());
+            + " " + shellQuote(root.spotifyClientSecret.trim())
+            + " " + shellQuote(root.effectiveSaveDir);
         spotifyRunner.run(cmd);
     }
 
@@ -439,6 +699,13 @@ Item {
     onSpotifyEnabledChanged: restartSpotify()
     onSpotifyClientIdChanged: restartSpotify()
     onSpotifyClientSecretChanged: restartSpotify()
+    onEffectiveSaveDirChanged: {
+        restartSpotify();
+        root.mprisLocal = { trackId: "", status: "idle", lines: [], hasWordSync: false };
+        if (root.mprisState.trackId !== "") {
+            requestLocalLookup(root.mprisState);
+        }
+    }
 
     Component.onDestruction: {
         stopping = true;
@@ -449,8 +716,18 @@ Item {
     function retrySync() {
         root.retrying = true;
         if (root.activeSource === "spotify" && root.spotifySocket && root.spotifySocket.status === WebSocket.Open) {
+            // spotifyDirect.py bypasses the saved copy, refetches online and overwrites it.
             root.spotifySocket.sendTextMessage(JSON.stringify({ type: "cmd", action: "retry" }));
-        } else if (root.mprisSocket && root.mprisSocket.status === WebSocket.Open) {
+            return;
+        }
+        const st = root.mprisState;
+        if (root.saveLyrics && st.trackId !== "") {
+            // Drop waybar-lyric's cached copy (only when online) so the refetch really hits the
+            // network, then ignore our saved copy for this track and overwrite it with the result.
+            runStoreCmd("retry", st.trackId, "retry-waybar --id " + shellQuote(st.trackId));
+            return;
+        }
+        if (root.mprisSocket && root.mprisSocket.status === WebSocket.Open) {
             root.mprisSocket.sendTextMessage(JSON.stringify({ type: "retry" }));
         } else {
             root.restartBridge();
@@ -469,58 +746,160 @@ Item {
         return false;
     }
 
-    function runPlayerControl(args) {
-        let cmd = waybarLyricCmd + " -q";
-        const plist = root.players.split(",").map(s => s.trim()).filter(s => s.length > 0);
-        for (let i = 0; i < plist.length; i++) {
-            cmd += " -p " + shellQuote(plist[i]);
+    // Local MPRIS control. waybar-lyric's control subcommands do not accept -p/--players, so a
+    // specific player is targeted with playerctl (falling back to waybar-lyric's own choice).
+    // action: "play-pause" | "next" | "previous" | "seek"
+    function runPlayerControl(action, posMs, playerName) {
+        let wlArgs = action;
+        let pcArgs = action;
+        if (action === "seek") {
+            const ms = Math.max(0, Math.round(posMs || 0));
+            wlArgs = "position " + ms + "ms";
+            pcArgs = "position " + (ms / 1000).toFixed(3);
         }
-        cmd += " " + args;
-        controlRunner.run(cmd);
+        const wl = waybarLyricCmd + " -q " + wlArgs;
+        root.cmdSeq += 1;
+        let cmd;
+        if (playerName && playerName !== "") {
+            cmd = "if command -v playerctl >/dev/null 2>&1; then playerctl -p " + shellQuote(playerName) + " " + pcArgs
+                + "; else " + wl + "; fi";
+        } else {
+            cmd = wl;
+        }
+        // Unique suffix: the executable engine ignores a source that is still connected, which
+        // used to swallow quick repeated clicks.
+        controlRunner.run(cmd + " # " + root.cmdSeq);
+        if (root.spotifyEnabled && root.spotifySocket) {
+            spotifyPollTimer.restart(); // let Spotify Direct see the change sooner
+        }
+    }
+
+    // The local Spotify MPRIS client (spotifast/spotify) if one is present on this machine.
+    function localSpotifyPlayer() {
+        const mp = root.mprisState;
+        if (mp.trackId !== "" && mp.status !== "Stopped" && isSpotifyMprisPlayer(mp.player)) {
+            return mprisPlayerName(mp.player);
+        }
+        return "";
+    }
+
+    function holdStatus(value) {
+        root.statusHoldValue = value;
+        root.statusHoldUntilMs = Date.now() + 4000;
+        root.status = value;
+    }
+
+    function transport(action, posMs) {
+        if (root.activeSource === "spotify") {
+            // Playing on this machine: drive the local client directly. Fast, and works when
+            // the Web API refuses the command (403 for some Connect devices like spotifast).
+            if (localSpotifyMatch()) {
+                runPlayerControl(action, posMs, localSpotifyPlayer());
+                return true;
+            }
+            if (action === "seek") {
+                root.lastSpotifySeekMs = Math.round(posMs || 0);
+            }
+            if (sendSpotifyCmd(action, posMs)) {
+                return true; // a failed cmd_result falls back to local MPRIS (see handleSpotifyCmdResult)
+            }
+            const lp = localSpotifyPlayer();
+            if (lp === "") {
+                return false;
+            }
+            runPlayerControl(action, posMs, lp);
+            return true;
+        }
+        runPlayerControl(action, posMs, mprisPlayerName(root.mprisState.player));
+        return true;
+    }
+
+    function handleSpotifyCmdResult(obj) {
+        if (obj.ok) {
+            return;
+        }
+        const action = String(obj.action || "");
+        const lp = localSpotifyPlayer();
+        if (lp !== "" && (action === "play-pause" || action === "next" || action === "previous" || action === "seek")) {
+            runPlayerControl(action, root.lastSpotifySeekMs, lp);
+            return;
+        }
+        // Nothing local to fall back to: drop the optimistic state change.
+        root.statusHoldUntilMs = 0;
+        applyActiveState(chooseActiveSource());
+    }
+
+    // MPRIS player name the transport would act on ("" = Spotify Web API / remote device).
+    function controlTarget() {
+        if (root.activeSource === "spotify") {
+            return localSpotifyMatch() ? localSpotifyPlayer() : "";
+        }
+        return mprisPlayerName(root.mprisState.player);
     }
 
     function playPause() {
-        if (root.activeSource === "spotify" && sendSpotifyCmd("play-pause", 0)) {
-            return;
+        const was = root.status;
+        const resuming = was !== "Playing";
+        const target = controlTarget();
+        let ok = false;
+        if (resuming && root.lastPausedPlayer !== "" && root.lastPausedPlayer !== target
+            && Date.now() - root.lastPausedAtMs < 1800000) {
+            runPlayerControl("play-pause", 0, root.lastPausedPlayer);
+            ok = true;
+        } else {
+            ok = transport("play-pause", 0);
         }
-        runPlayerControl("play-pause");
+        if (resuming) {
+            root.lastPausedPlayer = "";
+        } else if (ok) {
+            root.lastPausedPlayer = target;
+            root.lastPausedAtMs = Date.now();
+        }
+        if (ok) {
+            holdStatus(was === "Playing" ? "Paused" : "Playing");
+            if (root.status !== "Playing") {
+                root.serverPosNs = root.displayPosNs - root.offsetNs;
+                root.serverStampMs = Date.now();
+            }
+        }
     }
 
     function nextTrack() {
-        if (root.activeSource === "spotify" && sendSpotifyCmd("next", 0)) {
-            return;
-        }
-        runPlayerControl("next");
+        transport("next", 0);
     }
 
     function previousTrack() {
-        if (root.activeSource === "spotify" && sendSpotifyCmd("previous", 0)) {
-            return;
+        transport("previous", 0);
+    }
+
+    // Move the visible clock immediately; the player catches up on its next update.
+    function setLocalClock(posNs) {
+        const clockSt = (root.positionSource === "spotify") ? root.spotifyState : root.mprisState;
+        clockSt.serverPosNs = posNs;
+        clockSt.serverStampMs = Date.now();
+        clockSt.rawPosNs = -1;
+        if (root.activeSource === "spotify" && root.positionSource !== "spotify") {
+            root.spotifyState.serverPosNs = posNs;
+            root.spotifyState.serverStampMs = Date.now();
         }
-        runPlayerControl("previous");
+        root.serverPosNs = posNs;
+        root.serverStampMs = Date.now();
+        root.displayPosNs = posNs + root.offsetNs;
     }
 
     function seekToSeconds(sec) {
-        const clamped = Math.max(0, Math.round(sec));
-        root.serverPosNs = clamped * 1000000000;
-        root.displayPosNs = root.serverPosNs + root.offsetNs;
-        root.serverStampMs = Date.now();
-        if (root.activeSource === "spotify" && sendSpotifyCmd("seek", clamped * 1000)) {
-            return;
-        }
-        runPlayerControl("position " + clamped + "s");
+        const ms = Math.max(0, Math.round(sec * 1000));
+        setLocalClock(ms * 1000000);
+        transport("seek", ms);
     }
 
     function seekToLine(lineIndex) {
         if (lineIndex >= 0 && lineIndex < root.lines.length) {
-            root.serverPosNs = root.lines[lineIndex].timeNs;
-            root.displayPosNs = root.serverPosNs + Math.max(0, root.offsetNs);
-            root.serverStampMs = Date.now();
+            const posNs = root.lines[lineIndex].timeNs;
+            setLocalClock(posNs);
+            root.displayPosNs = posNs + Math.max(0, root.offsetNs);
             root.activeLineIndex = lineIndex;
-            if (root.activeSource === "spotify" && sendSpotifyCmd("seek", Math.round(root.serverPosNs / 1000000))) {
-                return;
-            }
-            runPlayerControl("position --lyric " + (lineIndex + 1));
+            transport("seek", Math.round(posNs / 1000000));
         }
     }
 
@@ -591,6 +970,36 @@ Item {
         id: controlRunner
     }
 
+    RunCommand {
+        id: storeRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout, stderr) {
+            root.handleStoreResult(cmd, stdout);
+        }
+    }
+
+    Timer {
+        id: spotifyPollTimer
+        interval: 700
+        repeat: false
+        onTriggered: root.sendSpotifyCmd("poll", 0)
+    }
+
+    Timer {
+        id: mprisSaveTimer
+        // Give waybar-lyric a moment to write its cache before the store reads it.
+        interval: 1200
+        repeat: false
+        property string trackId: ""
+        property bool force: false
+        onTriggered: {
+            if (root.saveLyrics && trackId !== "" && root.mprisState.trackId === trackId) {
+                root.runStoreCmd("save", trackId,
+                    "save-waybar --dir " + root.shellQuote(root.effectiveSaveDir)
+                    + " --id " + root.shellQuote(trackId) + (force ? " --force" : ""));
+            }
+        }
+    }
+
     WebSocketServer {
         id: server
         listen: true
@@ -619,6 +1028,8 @@ Item {
                             root.spotifyPid = String(obj.pid || "");
                         } else if (obj.type === "spotify_tick") {
                             root.handleTick(obj, "spotify");
+                        } else if (obj.type === "cmd_result") {
+                            root.handleSpotifyCmdResult(obj);
                         }
                         return;
                     }

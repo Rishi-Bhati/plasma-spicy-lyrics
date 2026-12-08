@@ -16,6 +16,8 @@ A KDE Plasma 6 taskbar widget and concert-view popup for real-time word-by-word 
   - Smooth auto-scrolling synced lyric sheet with clickable lines to seek directly (`waybar-lyric position --lyric`).
   - Interactive seek bar and transport controls (`Previous`, `Play/Pause`, `Next`).
 - **Configurable**: Player priority (`-p`), profanity filter (`none` / `partial` / `full`), fixed taskbar width, font size, and auto-hide when idle.
+- **Offline lyrics** (*Settings → Offline Lyrics*, on by default): every song's lyrics are saved to `~/.local/share/plasma-spicy-lyrics/lyrics` (configurable) as a readable `Artist - Title.lrc` plus exact word timing in `.sync/`. Saved lyrics are loaded first, with no network, for Spotify Direct and any MPRIS player (spotifast, VLC, MPV, browsers). You can also drop your own `Artist - Title.lrc` files in that folder. **Retry Sync** skips the saved copy, fetches online again and updates it.
+- **Spotify Direct** (optional): reads playback from the Spotify Web API and prefetches lyrics for the next queued tracks. When the track plays on this machine (spotifast/spotify), the lyric clock and transport controls use the local MPRIS player, with the Web API as a fallback for remote devices.
 
 ## Requirements
 
@@ -42,5 +44,14 @@ Then right-click your KDE Plasma panel → **Add or Manage Widgets...** → sear
 
 - `src/lyric-bridge.c` → `package/contents/ui/tools/lyricBridge`: Native C11 WebSocket bridge (~27 KB binary, ~2 MB RAM) that streams `waybar-lyric -q -d -T -u 100ms`, deduplicates `lines` per track, handles manual retries, and probes TCP connectivity for automatic recovery after network loss.
 - `package/contents/ui/LyricBackend.qml`: Manages the local `WebSocketServer`, normalizes word/line timings, runs the 60 FPS interpolation clock, and dispatches player controls.
+- `package/contents/ui/tools/spotifyDirect.py`: Optional Spotify Web API bridge (stdlib only): playback polling, multi-provider lyric search with cleaned titles and completeness checks, queue prefetch, and transport commands.
+- `package/contents/ui/tools/lyricsStore.py`: Local lyric store (stdlib only), used as a module by `spotifyDirect.py` and as a CLI by the widget for MPRIS tracks.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests -v        # offline store tests
+python3 tests/live_spotify_direct.py [--player]  # live fetch/prefetch checks (--player toggles play/pause and restores it)
+```
 - `package/contents/ui/SpicyWordLine.qml`: Renders left-to-right clipped sweep fills, kinetic lift, and lazy GPU glow on the active word.
 - `package/contents/ui/CompactRepresentation.qml` & `FullRepresentation.qml`: Taskbar pill and concert view popup.

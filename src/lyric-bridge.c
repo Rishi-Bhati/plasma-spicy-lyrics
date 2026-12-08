@@ -297,7 +297,7 @@ static int ws_handle_incoming(int sock) {
 static bool check_online(void) {
     static const char *hosts[] = { "1.1.1.1", "lrclib.net" };
     for (size_t i = 0; i < 2; i++) {
-        int s = connect_tcp(hosts[i], "443", 2000);
+        int s = connect_tcp(hosts[i], "443", 1200);
         if (s >= 0) {
             close(s);
             return true;
@@ -598,6 +598,7 @@ int main(int argc, char **argv) {
     uint64_t next_retry_ms = 0;
     uint64_t getting_since_ms = 0;
     bool offline_notified = false;
+    uint64_t next_online_check_ms = 0;
 
     size_t line_cap = 131072;
     char *line_buf = malloc(line_cap);
@@ -720,33 +721,20 @@ int main(int argc, char **argv) {
                                 if (track_id[0] && strcmp(alt, "no_lyric") == 0 && !g_stop) {
                                     if (next_retry_ms == 0) {
                                         if (!check_online()) {
-                                            offline_notified = true;
-                                            const char *net_off = "{\"type\":\"net\",\"offline\":true}";
-                                            if (!ws_send_text(sock, net_off, strlen(net_off))) g_stop = 1;
-                                            while (!g_stop && !trigger_restart) {
-                                                struct pollfd wp = { .fd = sock, .events = POLLIN };
-                                                int wr = poll(&wp, 1, 4000);
-                                                if (wr < 0 && errno != EINTR) { g_stop = 1; break; }
-                                                if (wr > 0) {
-                                                    if (wp.revents & (POLLERR | POLLHUP | POLLNVAL)) { g_stop = 1; break; }
-                                                    if (wp.revents & POLLIN) {
-                                                        int ir = ws_handle_incoming(sock);
-                                                        if (ir < 0) { g_stop = 1; break; }
-                                                        if (ir > 0) { trigger_restart = true; break; }
-                                                    }
-                                                }
-                                                if (check_online()) {
-                                                    offline_notified = false;
-                                                    const char *net_ok = "{\"type\":\"net\",\"offline\":false}";
-                                                    ws_send_text(sock, net_ok, strlen(net_ok));
-                                                    trigger_restart = true;
-                                                    break;
-                                                }
+                                            /* Offline: keep forwarding ticks (position/status) so the
+                                             * widget can keep saved lyrics in sync; re-check the
+                                             * network periodically and restart once it is back. */
+                                            if (!offline_notified) {
+                                                offline_notified = true;
+                                                const char *net_off = "{\"type\":\"net\",\"offline\":true}";
+                                                if (!ws_send_text(sock, net_off, strlen(net_off))) g_stop = 1;
                                             }
+                                            next_retry_ms = now + 4000ULL;
+                                            next_online_check_ms = now + 4000ULL;
                                         } else if (retry_attempts < 2) {
                                             next_retry_ms = now + (retry_attempts == 0 ? 15000ULL : 45000ULL);
                                         }
-                                    } else if (now >= next_retry_ms) {
+                                    } else if (now >= next_retry_ms && !offline_notified) {
                                         retry_attempts++;
                                         next_retry_ms = 0;
                                         trigger_restart = true;
@@ -767,6 +755,17 @@ int main(int argc, char **argv) {
                 }
             } else if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 trigger_restart = true;
+            }
+
+            if (!g_stop && !trigger_restart && offline_notified && monotonic_ms() >= next_online_check_ms) {
+                next_online_check_ms = monotonic_ms() + 4000ULL;
+                if (check_online()) {
+                    offline_notified = false;
+                    next_retry_ms = 0;
+                    const char *net_ok = "{\"type\":\"net\",\"offline\":false}";
+                    ws_send_text(sock, net_ok, strlen(net_ok));
+                    trigger_restart = true;
+                }
             }
 
             if (!g_stop && !trigger_restart && getting_since_ms > 0) {
