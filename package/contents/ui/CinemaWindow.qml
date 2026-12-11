@@ -18,6 +18,49 @@ Window {
 
     property bool controlsActive: true
 
+    // Lyric timing panel. "Pinned" when opened on purpose (Sync chip / O key); a mouse-wheel or
+    // arrow-key nudge only "peeks" it, and it hides again a few seconds after the last nudge.
+    property bool syncOpen: false
+    property bool syncPinned: false
+
+    function openSync(pinned) {
+        syncPinned = pinned || syncPinned;
+        syncOpen = true;
+        if (!syncPinned) {
+            syncPeekTimer.restart();
+        }
+    }
+
+    function closeSync() {
+        syncOpen = false;
+        syncPinned = false;
+        syncPeekTimer.stop();
+    }
+
+    function syncInteracted() {
+        wakeControls();
+        if (syncOpen && !syncPinned) {
+            syncPeekTimer.restart();
+        }
+    }
+
+    function nudgeOffset(ms) {
+        openSync(false);
+        backend.adjustOffset(ms);
+        syncInteracted();
+    }
+
+    property real wheelAcc: 0
+    function wheelNudge(wheel) {
+        wheelAcc += wheel.angleDelta.y !== 0 ? wheel.angleDelta.y : wheel.angleDelta.x;
+        const step = (wheel.modifiers & Qt.ShiftModifier) ? 10
+            : ((wheel.modifiers & Qt.ControlModifier) ? 250 : 50);
+        while (Math.abs(wheelAcc) >= 120) {
+            nudgeOffset(wheelAcc > 0 ? step : -step); // wheel up = lyrics earlier
+            wheelAcc += wheelAcc > 0 ? -120 : 120;
+        }
+    }
+
     readonly property bool inInterlude: {
         if (backend.alt === "music") {
             return true;
@@ -86,6 +129,17 @@ Window {
     Component.onCompleted: wakeControls()
 
     Timer {
+        id: syncPeekTimer
+        interval: 4500
+        repeat: false
+        onTriggered: {
+            if (!win.syncPinned) {
+                win.syncOpen = false;
+            }
+        }
+    }
+
+    Timer {
         id: idleTimer
         interval: 3200
         repeat: false
@@ -97,18 +151,46 @@ Window {
         anchors.fill: parent
         focus: true
 
-        Keys.onEscapePressed: win.closeCinema()
+        Keys.onEscapePressed: {
+            if (win.syncOpen) {
+                win.closeSync();
+            } else {
+                win.closeCinema();
+            }
+        }
         Keys.onPressed: function(event) {
             win.wakeControls();
-            if (event.key === Qt.Key_Space) {
+            const fine = (event.modifiers & Qt.ShiftModifier) ? 100 : 10;
+            if (event.key === Qt.Key_O) {
+                if (win.syncOpen && win.syncPinned) {
+                    win.closeSync();
+                } else {
+                    win.openSync(true);
+                }
+                event.accepted = true;
+            } else if (event.key === Qt.Key_T) {
+                win.openSync(false);
+                syncPanel.tap();
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Up) {
+                win.nudgeOffset(fine);
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Down) {
+                win.nudgeOffset(-fine);
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Backspace && win.syncOpen) {
+                win.backend.resetTrackOffset();
+                win.syncInteracted();
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Space) {
                 win.backend.playPause();
                 event.accepted = true;
             } else if (event.key === Qt.Key_Left) {
-                win.backend.seekToSeconds(Math.max(0, (win.backend.displayPosNs / 1000000000) - 5));
+                win.backend.seekToSeconds(Math.max(0, (win.backend.audioPosNs / 1000000000) - 5));
                 event.accepted = true;
             } else if (event.key === Qt.Key_Right) {
                 const maxSec = win.backend.lengthNs > 0 ? (win.backend.lengthNs / 1000000000) : 1e9;
-                win.backend.seekToSeconds(Math.min(maxSec, (win.backend.displayPosNs / 1000000000) + 5));
+                win.backend.seekToSeconds(Math.min(maxSec, (win.backend.audioPosNs / 1000000000) + 5));
                 event.accepted = true;
             } else if (event.key === Qt.Key_N) {
                 win.backend.nextTrack();
@@ -126,12 +208,40 @@ Window {
         HoverHandler {
             onPointChanged: win.pointerMoved(point.scenePosition)
             // Hide the mouse pointer while idle; it returns on movement.
-            cursorShape: (win.controlsActive || themePopup.visible) ? Qt.ArrowCursor : Qt.BlankCursor
+            cursorShape: (win.controlsActive || themePopup.visible || win.syncOpen) ? Qt.ArrowCursor : Qt.BlankCursor
         }
 
         Loader {
             anchors.fill: parent
             sourceComponent: win.cinemaTheme === "minimal" ? minimalThemeComponent : classicThemeComponent
+        }
+
+        // Mouse wheel anywhere = lyric timing nudge (up: lyrics earlier, down: later; Shift
+        // fine 10 ms, Ctrl coarse 250 ms). NoButton lets clicks and drags reach the theme.
+        MouseArea {
+            anchors.fill: parent
+            z: 5
+            acceptedButtons: Qt.NoButton
+            onWheel: function(wheel) {
+                win.wheelNudge(wheel);
+                wheel.accepted = true;
+            }
+        }
+
+        SyncPanel {
+            id: syncPanel
+            backend: win.backend
+            z: 20
+            width: Math.min(implicitWidth, win.width - 48)
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: win.syncOpen ? 28 : -height
+            opacity: win.syncOpen ? 1 : 0
+            visible: opacity > 0.01
+            Behavior on opacity { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+            Behavior on anchors.bottomMargin { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+            onCloseRequested: win.closeSync()
+            onInteracted: win.syncInteracted()
         }
 
         // Top-right floating controls, shared by all themes: theme picker,
@@ -303,6 +413,61 @@ Window {
                         }
                     }
                 }
+            }
+
+            // Lyric timing (offset) panel
+            Rectangle {
+                width: syncChipRow.implicitWidth + 20
+                height: 34
+                radius: 17
+                color: win.chipFill(syncChipMouse.containsMouse || win.syncOpen ? 0.24 : 0.12)
+                border.width: 1
+                border.color: win.chipFill(0.16)
+                Behavior on color { ColorAnimation { duration: 120 } }
+
+                Row {
+                    id: syncChipRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Kirigami.Icon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 16
+                        height: 16
+                        source: "chronometer"
+                        color: win.chipInk
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: win.backend.trackOffsetMs !== 0
+                            ? i18n("Timing %1", win.backend.formatOffset(win.backend.offsetMs))
+                            : i18n("Timing")
+                        color: win.chipInk
+                        font.family: "Noto Sans"
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+                }
+
+                MouseArea {
+                    id: syncChipMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        win.wakeControls();
+                        if (win.syncOpen && win.syncPinned) {
+                            win.closeSync();
+                        } else {
+                            win.openSync(true);
+                        }
+                    }
+                }
+
+                ToolTip.visible: syncChipMouse.containsMouse
+                ToolTip.text: i18n("Lyric timing (O)")
+                ToolTip.delay: 300
             }
 
             // Retry sync

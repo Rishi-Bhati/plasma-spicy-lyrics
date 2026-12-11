@@ -308,7 +308,7 @@ Item {
                         height: 16
 
                         readonly property real ratio: root.backend.lengthNs > 0
-                            ? Math.max(0, Math.min(1, root.backend.displayPosNs / root.backend.lengthNs))
+                            ? Math.max(0, Math.min(1, root.backend.audioPosNs / root.backend.lengthNs))
                             : 0
 
                         Rectangle {
@@ -361,7 +361,7 @@ Item {
                             color: Qt.rgba(1, 1, 1, 0.62)
                             font.family: "Noto Sans"
                             font.pixelSize: 11
-                            text: root.backend.formatTimeNs(root.backend.displayPosNs)
+                            text: root.backend.formatTimeNs(root.backend.audioPosNs)
                         }
 
                         Row {

@@ -11,6 +11,12 @@ Used as a module by spotifyDirect.py and as a CLI by LyricBackend.qml:
     lyricsStore.py save-waybar --dir D --id WAYBAR_ID [--force]
     lyricsStore.py retry-waybar --id WAYBAR_ID
     lyricsStore.py stats --dir D
+    lyricsStore.py offset-get --artist A --title T
+    lyricsStore.py offset-set --artist A --title T --ms N      (N=0 forgets the song)
+    lyricsStore.py offset-clear
+
+Per-song lyric timing offsets live in OFFSETS_FILE (independent of the lyric folder, so they
+work even when saving lyrics is off): {"version": 1, "offsets": {"artist|title": {"ms": N, ...}}}
 """
 import argparse
 import fcntl
@@ -30,6 +36,8 @@ from pathlib import Path
 
 STORE_VERSION = 1
 DEFAULT_DIR = "~/.local/share/plasma-spicy-lyrics/lyrics"
+OFFSETS_FILE = "~/.local/share/plasma-spicy-lyrics/offsets.json"
+OFFSET_LIMIT_MS = 30000
 
 
 def _waybar_cache_dir() -> Path:
@@ -558,6 +566,82 @@ def retry_waybar(waybar_id: str) -> dict:
     return {"online": online, "removed": removed}
 
 
+# ---- Per-song timing offsets ------------------------------------------------------------
+
+def _offsets_path(path: str = "") -> Path:
+    return resolve_dir(path or OFFSETS_FILE)
+
+
+@contextmanager
+def _offsets_locked(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path.with_name("." + path.name + ".lock")), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _read_offsets(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        offs = data.get("offsets") if isinstance(data, dict) else None
+        return offs if isinstance(offs, dict) else {}
+    except Exception:
+        return {}
+
+
+def offset_key(artist: str, title: str) -> str:
+    """Same key as the lyric store, so remixes/"feat." variants share one offset."""
+    if not norm_text(clean_title(title)):
+        return ""
+    return track_key(artist, title)
+
+
+def get_offset(artist: str, title: str, path: str = "") -> dict:
+    key = offset_key(artist, title)
+    if not key:
+        return {"key": "", "ms": 0, "found": False}
+    entry = _read_offsets(_offsets_path(path)).get(key)
+    try:
+        ms = int(entry.get("ms", 0)) if isinstance(entry, dict) else 0
+    except (TypeError, ValueError):
+        ms = 0
+    return {"key": key, "ms": ms, "found": isinstance(entry, dict)}
+
+
+def set_offset(artist: str, title: str, ms: int, path: str = "") -> dict:
+    key = offset_key(artist, title)
+    if not key:
+        return {"key": "", "ms": 0, "saved": False}
+    ms = max(-OFFSET_LIMIT_MS, min(OFFSET_LIMIT_MS, int(ms)))
+    p = _offsets_path(path)
+    with _offsets_locked(p):
+        offs = _read_offsets(p)
+        if ms == 0:
+            offs.pop(key, None)
+        else:
+            offs[key] = {"ms": ms, "artist": artist or "", "title": title or "", "updated": int(time.time())}
+        _atomic_write(p, json.dumps({"version": 1, "offsets": offs}, ensure_ascii=False, indent=1, sort_keys=True))
+    return {"key": key, "ms": ms, "saved": True}
+
+
+def clear_offsets(path: str = "") -> dict:
+    p = _offsets_path(path)
+    with _offsets_locked(p):
+        n = len(_read_offsets(p))
+        _atomic_write(p, json.dumps({"version": 1, "offsets": {}}))
+    return {"cleared": n}
+
+
+def count_offsets(path: str = "") -> int:
+    return len(_read_offsets(_offsets_path(path)))
+
+
 # ---- CLI ----------------------------------------------------------------------------
 
 def _cli(argv=None) -> int:
@@ -588,6 +672,23 @@ def _cli(argv=None) -> int:
     st.add_argument("--dir", default=DEFAULT_DIR)
     st.add_argument("--tag", default="")
 
+    og = sub.add_parser("offset-get")
+    og.add_argument("--artist", default="")
+    og.add_argument("--title", default="")
+    og.add_argument("--file", default="")
+    og.add_argument("--tag", default="")
+
+    os_ = sub.add_parser("offset-set")
+    os_.add_argument("--artist", default="")
+    os_.add_argument("--title", default="")
+    os_.add_argument("--ms", type=int, required=True)
+    os_.add_argument("--file", default="")
+    os_.add_argument("--tag", default="")
+
+    oc = sub.add_parser("offset-clear")
+    oc.add_argument("--file", default="")
+    oc.add_argument("--tag", default="")
+
     a = ap.parse_args(argv)
     out = {}
     try:
@@ -608,6 +709,13 @@ def _cli(argv=None) -> int:
             out = retry_waybar(a.id)
         elif a.cmd == "stats":
             out = stats(a.dir)
+            out["offsets"] = count_offsets()
+        elif a.cmd == "offset-get":
+            out = get_offset(a.artist, a.title, a.file)
+        elif a.cmd == "offset-set":
+            out = set_offset(a.artist, a.title, a.ms, a.file)
+        elif a.cmd == "offset-clear":
+            out = clear_offsets(a.file)
     except Exception as exc:
         out = {"error": str(exc)}
     sys.stdout.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n")

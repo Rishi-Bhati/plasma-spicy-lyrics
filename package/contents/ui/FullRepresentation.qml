@@ -14,6 +14,7 @@ Item {
     property color dominantColor: "#141920"
 
     property bool autoFollow: true
+    property bool syncOpen: false
 
     Layout.preferredWidth: 340
     Layout.preferredHeight: 410
@@ -212,7 +213,51 @@ Item {
                     }
 
                     Rectangle {
+                        id: timingBtn
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
+                        width: 24
+                        height: 24
+                        radius: 12
+                        color: Qt.rgba(1, 1, 1, (timingMouse.containsMouse || root.syncOpen) ? 0.16 : 0.06)
+                        Behavior on color { ColorAnimation { duration: 120 } }
+
+                        Kirigami.Icon {
+                            anchors.centerIn: parent
+                            width: 14
+                            height: 14
+                            source: "chronometer"
+                            color: "#ffffff"
+                        }
+
+                        // Marks songs that have their own timing fix
+                        Rectangle {
+                            visible: backend.trackOffsetMs !== 0
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            width: 6
+                            height: 6
+                            radius: 3
+                            color: "#5ee6a0"
+                        }
+
+                        MouseArea {
+                            id: timingMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.syncOpen = !root.syncOpen
+                        }
+
+                        ToolTip.visible: timingMouse.containsMouse
+                        ToolTip.text: i18n("Lyric timing (%1)", backend.formatOffset(backend.offsetMs))
+                        ToolTip.delay: 400
+                    }
+
+                    Rectangle {
                         id: retryIconBtn
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
                         width: 24
                         height: 24
                         radius: 12
@@ -255,6 +300,8 @@ Item {
 
                     Rectangle {
                         id: cinemaBtn
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
                         visible: root.mainRoot !== null
                         width: 24
                         height: 24
@@ -549,7 +596,7 @@ Item {
                     height: 14
 
                     readonly property real ratio: backend.lengthNs > 0
-                        ? Math.max(0, Math.min(1, backend.displayPosNs / backend.lengthNs))
+                        ? Math.max(0, Math.min(1, backend.audioPosNs / backend.lengthNs))
                         : 0
 
                     Rectangle {
@@ -601,7 +648,7 @@ Item {
                         color: Qt.rgba(1, 1, 1, 0.58)
                         font.family: "Noto Sans"
                         font.pixelSize: 10
-                        text: backend.formatTimeNs(backend.displayPosNs)
+                        text: backend.formatTimeNs(backend.audioPosNs)
                     }
 
                     Row {
@@ -684,5 +731,19 @@ Item {
                 }
             }
         }
+    }
+
+    // Lyric timing tool over the lyrics (toggled by the stopwatch button in the header)
+    SyncPanel {
+        backend: root.backend
+        compact: true
+        z: 50
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 10
+        anchors.bottomMargin: 70
+        visible: root.syncOpen
+        onCloseRequested: root.syncOpen = false
     }
 }

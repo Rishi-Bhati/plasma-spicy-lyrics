@@ -8,8 +8,25 @@ Item {
     property string players: ""
     property string profanityFilter: "none"
     property bool animationNeeded: true
-    property int offsetMs: 0 // visual lead: positive shows lyrics earlier
+    // Lyric timing. Positive = lyrics shown earlier. The total offset is the default from the
+    // settings plus a per-song correction that is saved (lyricsStore.py offset-*) and restored
+    // whenever the song plays again.
+    property int globalOffsetMs: 0
+    property int trackOffsetMs: 0
+    readonly property int trackOffsetLimitMs: 30000
+    readonly property int offsetMs: globalOffsetMs + trackOffsetMs
     readonly property double offsetNs: offsetMs * 1000000
+    // Where the audio actually is (displayPosNs is the lyric clock, i.e. audio + offset).
+    readonly property double audioPosNs: Math.max(0, displayPosNs - offsetNs)
+    property double appliedOffsetNs: 0
+    property string trackOffsetFor: ""   // trackId whose per-song offset trackOffsetMs belongs to
+    property bool trackOffsetLoaded: false
+    property bool trackOffsetTouched: false // user changed it before the saved value arrived
+    property var trackOffsetCache: ({})  // trackId -> ms (this session)
+    property var pendingOffsetSave: null
+    property var tapSamples: []
+    // Bumped on every offset change so UIs can show a short "saved" confirmation.
+    property int offsetChangeSerial: 0
 
     property bool spotifyEnabled: false
     property string spotifyClientId: ""
@@ -233,6 +250,150 @@ Item {
         return { lines: out, hasWordSync: anyWordSync };
     }
 
+    // Apply an offset change to the lyric clock right away (no glide), so the effect of every
+    // nudge is visible immediately, also while paused.
+    onOffsetNsChanged: {
+        const d = root.offsetNs - root.appliedOffsetNs;
+        root.appliedOffsetNs = root.offsetNs;
+        if (d !== 0) {
+            root.displayPosNs = root.displayPosNs + d;
+            root.activeLineIndex = computeActiveLineIndex(root.displayPosNs);
+        }
+    }
+
+    onTrackIdChanged: Qt.callLater(root.loadTrackOffset)
+
+    function offsetArgs(artist, title) {
+        return " --artist " + shellQuote(artist) + " --title " + shellQuote(title);
+    }
+
+    function trackArtist() {
+        return root.artist !== "" ? root.artist : root.artistsDisplay;
+    }
+
+    function loadTrackOffset() {
+        const id = root.trackId;
+        if (id === root.trackOffsetFor) {
+            return;
+        }
+        flushOffsetSave();
+        root.tapSamples = [];
+        root.trackOffsetFor = id;
+        root.trackOffsetTouched = false;
+        if (id === "") {
+            root.trackOffsetLoaded = true;
+            root.trackOffsetMs = 0;
+            return;
+        }
+        const cached = root.trackOffsetCache[id];
+        if (cached !== undefined) {
+            root.trackOffsetLoaded = true;
+            root.trackOffsetMs = cached;
+            return;
+        }
+        root.trackOffsetLoaded = false;
+        root.trackOffsetMs = 0;
+        if (root.title !== "") {
+            runStoreCmd("offset-get", id, "offset-get" + offsetArgs(trackArtist(), root.title));
+        } else {
+            root.trackOffsetLoaded = true;
+        }
+    }
+
+    // Per-song offset (on top of the default from the settings), saved for next time.
+    function setTrackOffset(ms) {
+        if (root.trackId === "") {
+            return;
+        }
+        if (root.trackOffsetFor !== root.trackId) {
+            loadTrackOffset();
+        }
+        const v = Math.max(-root.trackOffsetLimitMs, Math.min(root.trackOffsetLimitMs, Math.round(ms)));
+        root.trackOffsetTouched = true;
+        root.trackOffsetMs = v;
+        const cache = root.trackOffsetCache;
+        cache[root.trackId] = v;
+        root.pendingOffsetSave = { trackId: root.trackId, artist: trackArtist(), title: root.title, ms: v };
+        root.offsetChangeSerial += 1;
+        offsetSaveTimer.restart();
+    }
+
+    function adjustOffset(deltaMs) {
+        setTrackOffset(root.trackOffsetMs + deltaMs);
+    }
+
+    function resetTrackOffset() {
+        root.tapSamples = [];
+        setTrackOffset(0);
+    }
+
+    function flushOffsetSave() {
+        const p = root.pendingOffsetSave;
+        root.pendingOffsetSave = null;
+        offsetSaveTimer.stop();
+        if (p && p.title !== "") {
+            runStoreCmd("offset-set", p.trackId, "offset-set" + offsetArgs(p.artist, p.title) + " --ms " + p.ms);
+        }
+    }
+
+    // Where the audio is right now, from the player clock (not the smoothed display clock).
+    function liveAudioPosNs() {
+        if (root.isPlaying && root.serverStampMs > 0) {
+            return root.serverPosNs + (Date.now() - root.serverStampMs) * 1000000;
+        }
+        return root.audioPosNs;
+    }
+
+    // The line whose start is closest to what is on screen now (within 5 s), or -1.
+    function nearestLineStart(shownNs) {
+        const arr = root.lines;
+        let best = -1;
+        let bestDist = 5000000000;
+        for (let i = 0; i < arr.length; i++) {
+            if (!arr[i].text) {
+                continue;
+            }
+            const dist = Math.abs(arr[i].timeNs - shownNs);
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    // Tap sync: called the moment the user hears a lyric line begin. Matches the tap to the
+    // nearest line start and sets the offset that makes that line start exactly now. Several
+    // taps are combined (median) so one sloppy tap does not throw the timing off.
+    function tapSync() {
+        if (root.trackId === "" || root.lines.length === 0) {
+            return { ok: false, text: "" };
+        }
+        const audio = liveAudioPosNs();
+        const idx = nearestLineStart(audio + root.offsetNs);
+        if (idx < 0) {
+            return { ok: false, text: "" };
+        }
+        const needMs = (root.lines[idx].timeNs - audio) / 1000000 - root.globalOffsetMs;
+        const now = Date.now();
+        const samples = root.tapSamples.filter(t => now - t.at < 45000);
+        samples.push({ ms: needMs, at: now });
+        while (samples.length > 5) {
+            samples.shift();
+        }
+        root.tapSamples = samples;
+        const sorted = samples.map(t => t.ms).sort((a, b) => a - b);
+        const mid = sorted.length >> 1;
+        const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+        setTrackOffset(median);
+        return { ok: true, text: root.lines[idx].text, count: samples.length };
+    }
+
+    function formatOffset(ms) {
+        const v = Math.round(ms);
+        return (v > 0 ? "+" : (v < 0 ? "\u2212" : "\u00b1")) + Math.abs(v) + " ms";
+    }
+
     function computeActiveLineIndex(posNs) {
         const arr = root.lines;
         if (!arr || arr.length === 0) {
@@ -445,6 +606,21 @@ Item {
             res = {};
         }
         const st = root.mprisState;
+        if (req.kind === "offset-get") {
+            if (req.trackId === root.trackOffsetFor && !root.trackOffsetLoaded) {
+                root.trackOffsetLoaded = true;
+                const ms = Number(res.ms || 0);
+                if (!root.trackOffsetTouched) {
+                    const cache = root.trackOffsetCache;
+                    cache[req.trackId] = ms;
+                    root.trackOffsetMs = ms;
+                }
+            }
+            return;
+        }
+        if (req.kind === "offset-set") {
+            return;
+        }
         if (req.kind === "lookup") {
             if (root.mprisLocal.trackId !== req.trackId) {
                 return;
@@ -711,6 +887,7 @@ Item {
 
     Component.onDestruction: {
         stopping = true;
+        flushOffsetSave();
         stopBridge();
         stopSpotify();
     }
@@ -897,10 +1074,10 @@ Item {
 
     function seekToLine(lineIndex) {
         if (lineIndex >= 0 && lineIndex < root.lines.length) {
-            const posNs = root.lines[lineIndex].timeNs;
+            // The line is sung at (lyric time - offset) in the audio.
+            const posNs = Math.max(0, root.lines[lineIndex].timeNs - root.offsetNs);
             setLocalClock(posNs);
-            root.displayPosNs = posNs + Math.max(0, root.offsetNs);
-            root.activeLineIndex = lineIndex;
+            root.activeLineIndex = computeActiveLineIndex(root.displayPosNs);
             transport("seek", Math.round(posNs / 1000000));
         }
     }
@@ -977,6 +1154,13 @@ Item {
         onExited: function(cmd, exitCode, exitStatus, stdout, stderr) {
             root.handleStoreResult(cmd, stdout);
         }
+    }
+
+    Timer {
+        id: offsetSaveTimer
+        interval: 700
+        repeat: false
+        onTriggered: root.flushOffsetSave()
     }
 
     Timer {

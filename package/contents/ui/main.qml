@@ -40,7 +40,7 @@ PlasmoidItem {
         id: lyricBackend
         players: Plasmoid.configuration.players
         profanityFilter: Plasmoid.configuration.profanityFilter
-        offsetMs: Plasmoid.configuration.lyricOffsetMs
+        globalOffsetMs: Plasmoid.configuration.lyricOffsetMs
         spotifyEnabled: Plasmoid.configuration.spotifyEnabled
         spotifyClientId: Plasmoid.configuration.spotifyClientId
         spotifyClientSecret: Plasmoid.configuration.spotifyClientSecret

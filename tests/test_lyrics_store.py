@@ -292,5 +292,30 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(json.loads(out.stdout)["count"], 1)
 
 
+class OffsetTests(unittest.TestCase):
+    def test_offset_roundtrip_shared_key_and_forget(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = os.path.join(td, "offsets.json")
+            self.assertEqual(store.get_offset("ABBA", "Angeleyes", f)["ms"], 0)
+            store.set_offset("ABBA", "Angeleyes", 340, f)
+            # feat./remaster variants and artist lists share the song's offset
+            self.assertEqual(store.get_offset("ABBA, Someone", "Angeleyes - Remastered 2001", f)["ms"], 340)
+            store.set_offset("ABBA", "Angeleyes", -120, f)
+            self.assertEqual(store.get_offset("ABBA", "Angeleyes", f)["ms"], -120)
+            self.assertEqual(store.count_offsets(f), 1)
+            store.set_offset("ABBA", "Angeleyes", 0, f)
+            self.assertFalse(store.get_offset("ABBA", "Angeleyes", f)["found"])
+            self.assertEqual(store.get_offset("", "", f)["key"], "")
+
+    def test_offset_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = os.path.join(td, "sub", "offsets.json")
+            script = str(TOOLS / "lyricsStore.py")
+            run = lambda *a: json.loads(subprocess.run([sys.executable, script, *a], capture_output=True, text=True).stdout)
+            self.assertTrue(run("offset-set", "--artist", "Coldplay", "--title", "Yellow", "--ms", "250", "--file", f)["saved"])
+            self.assertEqual(run("offset-get", "--artist", "Coldplay", "--title", "Yellow", "--file", f)["ms"], 250)
+            self.assertEqual(run("offset-clear", "--file", f)["cleared"], 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

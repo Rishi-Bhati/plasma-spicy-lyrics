@@ -28,6 +28,7 @@ KCM.SimpleKCM {
     property string lyricsStoreInfo: ""
     property string lyricsResolvedDir: ""
     property int statsSeq: 0
+    property int savedOffsetCount: 0
 
     property string spotifyAuthState: ""
     property bool spotifyAuthBusy: false
@@ -93,9 +94,17 @@ KCM.SimpleKCM {
                 }
                 root.lyricsResolvedDir = String(res.dir || "");
                 root.lyricsStoreInfo = i18np("%1 saved track", "%1 saved tracks", Number(res.count || 0));
+                root.savedOffsetCount = Number(res.offsets || 0);
             } catch (e) {
                 root.lyricsStoreInfo = "";
             }
+        }
+    }
+
+    RunCommand {
+        id: offsetClearRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout, stderr) {
+            root.refreshLyricsStats();
         }
     }
 
@@ -190,16 +199,39 @@ KCM.SimpleKCM {
 
         SpinBox {
             id: lyricOffsetSpin
-            Kirigami.FormData.label: i18n("Lyrics timing offset (ms):")
-            from: -1000
-            to: 1000
-            stepSize: 20
+            Kirigami.FormData.label: i18n("Default timing offset (ms):")
+            from: -10000
+            to: 10000
+            stepSize: 10
+            editable: true
+            textFromValue: function(value) {
+                return (value > 0 ? "+" : "") + value;
+            }
+            valueFromText: function(text) {
+                const v = parseInt(String(text).replace(/[^0-9+\-−]/g, "").replace("−", "-"), 10);
+                return isNaN(v) ? 0 : v;
+            }
         }
 
         Label {
-            text: i18n("Positive values show lyrics earlier, negative values later.")
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 24
+            wrapMode: Text.WordWrap
+            text: i18n("Applies to every song. Positive shows lyrics earlier, negative later. For a single song, use the stopwatch button in the popup or the “Timing” button in full screen (or scroll the mouse wheel there): it shows the lyrics flowing live so you can line them up, and remembers the fix for that song.")
             font: Kirigami.Theme.smallFont
             opacity: 0.7
+        }
+
+        RowLayout {
+            Label {
+                text: i18np("%1 song has its own timing", "%1 songs have their own timing", root.savedOffsetCount)
+                opacity: 0.8
+            }
+            Button {
+                text: i18n("Forget all")
+                icon.name: "edit-clear-history"
+                enabled: root.savedOffsetCount > 0
+                onClicked: offsetClearRunner.run("python3 " + root.shellQuote(root.storeScriptPath) + " offset-clear # " + Date.now())
+            }
         }
 
         CheckBox {
