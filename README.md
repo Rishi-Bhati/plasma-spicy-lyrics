@@ -8,14 +8,18 @@ A KDE Plasma 6 taskbar widget and concert-view popup for real-time word-by-word 
 - **Kinetic word lift & album-colored glow** on the currently singing word (`Kirigami.ImageColors` + `MultiEffect`).
 - **Taskbar display (`CompactRepresentation`)**:
   - Fixed-width borderless lyrics directly on your KDE panel (no jumping layout or bulky pill).
-  - Auto-panning single-line lyrics that keep the active word centered even on narrow panels.
+  - Auto-panning single-line lyrics that keep the active word in view even on narrow panels, with selectable left / center / right text alignment (Settings → Taskbar text alignment; default center).
   - Breathing interlude dots during instrumental sections.
   - Click anywhere on the lyrics to open the compact popup; middle-click to toggle play/pause.
 - **Concert view popup (`FullRepresentation`)**:
   - Compact blurred album-art glass backdrop (`340×410`).
   - Smooth auto-scrolling synced lyric sheet with clickable lines to seek directly (`waybar-lyric position --lyric`).
   - Interactive seek bar and transport controls (`Previous`, `Play/Pause`, `Next`).
-- **Configurable**: Player priority (`-p`), profanity filter (`none` / `partial` / `full`), fixed taskbar width, font size, and auto-hide when idle.
+- **Full-screen themes** (*Settings → Full-Screen (Cinema) Theme*; affect only the full-screen window):
+  - **Classic** (default): blurred album-art backdrop, cover + transport, and the scrolling lyric sheet.
+  - **Brat** (minimal): only the current word, centered on a flat lime-green background in small, slightly blurred black lowercase Calibri with punctuation stripped (parenthesised backing vocals in a smaller size) — no album art or metadata — with `Previous`/`Next` buttons near the bottom that only appear while you move the mouse (`Esc` still exits).
+  - The theme can also be switched from inside the full-screen window: move the mouse and use the **Theme** picker in the top-right, next to Retry Sync and Exit (the choice is saved to settings).
+- **Configurable**: Player priority (`-p`), profanity filter (`none` / `partial` / `full`), fixed taskbar width, font size, taskbar text alignment (left / center / right), full-screen theme, and auto-hide when idle.
 - **Offline lyrics** (*Settings → Offline Lyrics*, on by default): every song's lyrics are saved to `~/.local/share/plasma-spicy-lyrics/lyrics` (configurable) as a readable `Artist - Title.lrc` plus exact word timing in `.sync/`. Saved lyrics are loaded first, with no network, for Spotify Direct and any MPRIS player (spotifast, VLC, MPV, browsers). You can also drop your own `Artist - Title.lrc` files in that folder. **Retry Sync** skips the saved copy, fetches online again and updates it.
 - **Spotify Direct** (optional): reads playback from the Spotify Web API and prefetches lyrics for the next queued tracks. When the track plays on this machine (spotifast/spotify), the lyric clock and transport controls use the local MPRIS player, with the Web API as a fallback for remote devices.
 
@@ -59,3 +63,4 @@ python3 tests/live_spotify_direct.py [--player]  # live fetch/prefetch checks (-
 ```
 - `package/contents/ui/SpicyWordLine.qml`: Renders left-to-right clipped sweep fills, kinetic lift, and lazy GPU glow on the active word.
 - `package/contents/ui/CompactRepresentation.qml` & `FullRepresentation.qml`: Taskbar pill and concert view popup.
+- `package/contents/ui/CinemaWindow.qml`: Full-screen shell (window, keyboard shortcuts, idle-control fade) that loads the selected theme; `ClassicCinemaTheme.qml` and `MinimalCinemaTheme.qml` are the interchangeable full-screen themes.

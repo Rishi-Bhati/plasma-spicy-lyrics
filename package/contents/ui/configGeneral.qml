@@ -12,6 +12,8 @@ KCM.SimpleKCM {
     property string cfg_profanityFilter
     property alias cfg_panelWidth: panelWidthSpin.value
     property alias cfg_panelFontSize: panelFontSizeSpin.value
+    property string cfg_panelTextAlign
+    property string cfg_cinemaTheme
     property alias cfg_hideWhenIdle: hideWhenIdleCheck.checked
     property alias cfg_lyricOffsetMs: lyricOffsetSpin.value
     property alias cfg_spotifyEnabled: spotifyEnabledCheck.checked
@@ -169,6 +171,23 @@ KCM.SimpleKCM {
             to: 24
         }
 
+        ComboBox {
+            id: panelTextAlignCombo
+            Kirigami.FormData.label: i18n("Taskbar text alignment:")
+            model: [
+                { text: i18n("Left"), value: "left" },
+                { text: i18n("Center"), value: "center" },
+                { text: i18n("Right"), value: "right" }
+            ]
+            textRole: "text"
+            valueRole: "value"
+            currentIndex: {
+                const idx = model.findIndex(item => item.value === root.cfg_panelTextAlign);
+                return idx >= 0 ? idx : 1;
+            }
+            onActivated: root.cfg_panelTextAlign = currentValue
+        }
+
         SpinBox {
             id: lyricOffsetSpin
             Kirigami.FormData.label: i18n("Lyrics timing offset (ms):")
@@ -187,6 +206,33 @@ KCM.SimpleKCM {
             id: hideWhenIdleCheck
             Kirigami.FormData.label: i18n("Behavior:")
             text: i18n("Hide taskbar widget when no player is active")
+        }
+
+        Kirigami.Separator {
+            Kirigami.FormData.isSection: true
+            Kirigami.FormData.label: i18n("Full-Screen (Cinema) Theme")
+        }
+
+        ComboBox {
+            id: cinemaThemeCombo
+            Kirigami.FormData.label: i18n("Theme:")
+            model: [
+                { text: i18n("Classic (album art + full lyrics)"), value: "classic" },
+                { text: i18n("Brat — minimal (current word only)"), value: "minimal" }
+            ]
+            textRole: "text"
+            valueRole: "value"
+            currentIndex: {
+                const idx = model.findIndex(item => item.value === root.cfg_cinemaTheme);
+                return idx >= 0 ? idx : 0;
+            }
+            onActivated: root.cfg_cinemaTheme = currentValue
+        }
+
+        Label {
+            text: i18n("Themes only change the full-screen window. Brat shows just the current word, centered on lime green in lowercase Calibri with no punctuation, with Previous/Next below it (shown while you move the mouse). You can also switch themes from the full-screen window itself (top-right, when you move the mouse).")
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
         }
 
         Kirigami.Separator {

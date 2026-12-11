@@ -15,6 +15,17 @@ Item {
     readonly property bool shouldHide: Plasmoid.configuration.hideWhenIdle && isIdle
     readonly property int fixedWidth: shouldHide ? 0 : Plasmoid.configuration.panelWidth
     readonly property int fontSizeCfg: Plasmoid.configuration.panelFontSize
+    // "left" / "center" (default) / "right"; unknown or missing values fall back to center
+    readonly property string textAlign: {
+        const a = String(Plasmoid.configuration.panelTextAlign || "center");
+        return (a === "left" || a === "right") ? a : "center";
+    }
+    readonly property bool alignLeft: textAlign === "left"
+    readonly property bool alignRight: textAlign === "right"
+    // Where the currently sung word sits (as a fraction of the viewport width) when a
+    // word line is too wide to fit. Center keeps the existing 0.45 anchor; left/right
+    // keep the sung word near that edge instead of in the middle.
+    readonly property real focusAnchor: alignLeft ? 0.15 : (alignRight ? 0.85 : 0.45)
 
     // Line shown in the panel. Hands off to the next line a little early (once the current
     // line's last word has started) so the incoming line is fully in when its first word starts.
@@ -151,9 +162,15 @@ Item {
 
                         x: {
                             if (wordLine.contentWidth <= lyricViewport.width) {
+                                if (root.alignLeft) {
+                                    return 0;
+                                }
+                                if (root.alignRight) {
+                                    return lyricViewport.width - wordLine.contentWidth;
+                                }
                                 return (lyricViewport.width - wordLine.contentWidth) * 0.5;
                             }
-                            const desired = (lyricViewport.width * 0.45) - wordLine.focusX;
+                            const desired = (lyricViewport.width * root.focusAnchor) - wordLine.focusX;
                             const minX = lyricViewport.width - wordLine.contentWidth;
                             return Math.max(minX, Math.min(0, desired));
                         }
@@ -187,7 +204,19 @@ Item {
 
             Row {
                 visible: !root.showWordLyrics
-                anchors.centerIn: parent
+                anchors.verticalCenter: parent.verticalCenter
+                // Same alignment choice as the word-by-word line above. Width is the
+                // Row's own (dots + text), so pinning by x keeps the whole block
+                // flush left/right instead of just the text inside it.
+                x: {
+                    if (root.alignLeft) {
+                        return 0;
+                    }
+                    if (root.alignRight) {
+                        return parent.width - width;
+                    }
+                    return (parent.width - width) * 0.5;
+                }
                 spacing: 6
 
                 Row {

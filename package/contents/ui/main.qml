@@ -56,6 +56,12 @@ PlasmoidItem {
         sourceComponent: CinemaWindow {
             backend: main.backend
             mainRoot: main
+            cinemaTheme: Plasmoid.configuration.cinemaTheme
+            // Theme picker in the full-screen window: persist the choice so
+            // settings and the window stay in sync (and it survives restarts).
+            onThemeChangeRequested: function(theme) {
+                Plasmoid.configuration.cinemaTheme = theme;
+            }
         }
     }
 

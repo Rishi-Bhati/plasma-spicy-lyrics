@@ -17,6 +17,14 @@
     <entry name="panelFontSize" type="Int">
       <default>13</default>
     </entry>
+    <entry name="panelTextAlign" type="String">
+      <label>Taskbar text alignment (left, center or right)</label>
+      <default>center</default>
+    </entry>
+    <entry name="cinemaTheme" type="String">
+      <label>Full-screen (Cinema) theme (classic or minimal)</label>
+      <default>classic</default>
+    </entry>
     <entry name="lyricOffsetMs" type="Int">
       <default>60</default>
     </entry>
