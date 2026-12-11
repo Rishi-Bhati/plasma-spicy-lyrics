@@ -24,7 +24,7 @@ A KDE Plasma 6 taskbar widget and concert-view popup for real-time word-by-word 
 - **KDE Plasma 6** (`plasmashell` 6.0+, `kpackagetool6`)
 - **Qt 6** with `QtWebSockets` and `QtQuick.Effects` (`qt6-websockets`, `qt6-declarative`)
 - **GCC + OpenSSL headers** (`gcc`, `openssl`) to compile the tiny (~27 KB, ~2 MB RSS) native C WebSocket bridge
-- **[waybar-lyric](https://github.com/Nadim147c/waybar-lyric)** installed in `$PATH` or `~/.local/bin/waybar-lyric`
+- **[waybar-lyric](https://github.com/Nadim147c/waybar-lyric)** — either already installed in `$PATH` or `~/.local/bin/waybar-lyric` (any recent version; tested with `0.18.3`), or **bundled automatically**: if none is found, `install.sh` builds the pinned upstream commit (`a9c5b67`) with **Go ≥ 1.25** and ships it inside the widget. Force the bundled build even when a system copy exists with `SPICY_BUNDLE_WAYBAR_LYRIC=1 ./install.sh`
 - Any MPRIS-compatible music player (`spotify`, `spotifast`, `spotify_player`, browser MPRIS, etc.)
 
 ## Installation
@@ -42,7 +42,11 @@ Then right-click your KDE Plasma panel → **Add or Manage Widgets...** → sear
 
 ## Architecture
 
-- `src/lyric-bridge.c` → `package/contents/ui/tools/lyricBridge`: Native C11 WebSocket bridge (~27 KB binary, ~2 MB RAM) that streams `waybar-lyric -q -d -T -u 100ms`, deduplicates `lines` per track, handles manual retries, and probes TCP connectivity for automatic recovery after network loss.
+- `src/lyric-bridge.c` → `package/contents/ui/tools/lyricBridge`: Native C11 WebSocket bridge (~27 KB binary, ~2 MB RAM) that streams `waybar-lyric -q -d -T -u 100ms`, deduplicates `lines` per track, handles manual retries, and probes TCP connectivity for automatic recovery after network loss. It prefers a system `waybar-lyric` and falls back to the bundled copy next to the bridge.
+
+### Third-party notice
+
+The bundled `waybar-lyric` binary (built by `install.sh` at install time, not redistributed with this repository) is from [Nadim147c/waybar-lyric](https://github.com/Nadim147c/waybar-lyric), licensed under the **GNU AGPL-3.0**. Its source is available at the pinned upstream commit (`a9c5b67`). This widget merely executes it as a separate child process; no upstream code is linked or modified.
 - `package/contents/ui/LyricBackend.qml`: Manages the local `WebSocketServer`, normalizes word/line timings, runs the 60 FPS interpolation clock, and dispatches player controls.
 - `package/contents/ui/tools/spotifyDirect.py`: Optional Spotify Web API bridge (stdlib only): playback polling, multi-provider lyric search with cleaned titles and completeness checks, queue prefetch, and transport commands.
 - `package/contents/ui/tools/lyricsStore.py`: Local lyric store (stdlib only), used as a module by `spotifyDirect.py` and as a CLI by the widget for MPRIS tracks.

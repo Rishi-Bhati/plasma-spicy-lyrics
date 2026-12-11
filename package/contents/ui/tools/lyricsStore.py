@@ -30,7 +30,17 @@ from pathlib import Path
 
 STORE_VERSION = 1
 DEFAULT_DIR = "~/.local/share/plasma-spicy-lyrics/lyrics"
-WAYBAR_CACHE_DIR = Path.home() / ".cache" / "waybar-lyric"
+
+
+def _waybar_cache_dir() -> Path:
+    """waybar-lyric's cache directory: $XDG_CACHE_HOME, else ~/.cache (what Go's os.UserCacheDir
+    gives upstream), plus "waybar-lyric". Read from the environment on every call."""
+    base = os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
+    return Path(base) / "waybar-lyric"
+
+
+# Import-time snapshot of _waybar_cache_dir(), kept for backward compat; new code calls the function.
+WAYBAR_CACHE_DIR = _waybar_cache_dir()
 
 # ---- Title / artist normalisation --------------------------------------------
 
@@ -455,7 +465,7 @@ def stats(store_dir) -> dict:
 def _waybar_cache_files(waybar_id: str):
     if not waybar_id:
         return []
-    pattern = str(WAYBAR_CACHE_DIR / (glob.escape(waybar_id) + ".*.json.gz"))
+    pattern = str(_waybar_cache_dir() / (glob.escape(waybar_id) + ".*.json.gz"))
     files = glob.glob(pattern)
     files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
     return files
@@ -491,12 +501,17 @@ def read_waybar_cache(waybar_id: str, wait_s: float = 3.0):
 
 
 def _waybar_lyric_bin():
+    """Path of a waybar-lyric we can run, or "" if there is none. A system copy wins (as in
+    install.sh); the copy install.sh bundles next to this file is only the last resort."""
     for d in os.environ.get("PATH", "").split(os.pathsep):
         p = os.path.join(d, "waybar-lyric")
         if os.access(p, os.X_OK):
             return p
     p = os.path.expanduser("~/.local/bin/waybar-lyric")
-    return p if os.access(p, os.X_OK) else ""
+    if os.access(p, os.X_OK):
+        return p
+    p = Path(__file__).resolve().parent / "waybar-lyric"
+    return str(p) if os.access(p, os.X_OK) else ""
 
 
 def save_from_waybar(store_dir, waybar_id: str, force: bool = False) -> dict:

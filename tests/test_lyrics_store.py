@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1] / "package" / "contents" / "ui" / "tools"
@@ -40,6 +41,99 @@ def full_lyrics(n=30, dur_ms=150000, words=True):
         else:
             lines.append({"time": t * NS, "line": f"line number {i}"})
     return lines
+
+
+@contextmanager
+def patch_env(**changes):
+    """Temporarily set environment variables; None removes one."""
+    old = {k: os.environ.get(k) for k in changes}
+
+    def apply(values):
+        for k, v in values.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    apply(changes)
+    try:
+        yield
+    finally:
+        apply(old)
+
+
+@contextmanager
+def patch_module_dir(path: Path):
+    """Pretend lyricsStore.py lives in `path`, so the waybar-lyric bundled "next to it" is looked
+    up in a temp dir and nothing is ever created in the real tools directory."""
+    real = store.__file__
+    store.__file__ = str(path / "lyricsStore.py")
+    try:
+        yield
+    finally:
+        store.__file__ = real
+
+
+def make_exe(path: Path) -> Path:
+    """Create a stand-in executable file at path."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def write_waybar_cache(cache: Path, wid: str) -> dict:
+    """Write one track the way waybar-lyric caches it (<id>.9.json.gz) into cache."""
+    meta = {"player": "org.mpris.MediaPlayer2.vlc", "id": wid, "artist": "Local Artist", "artists": ["Local Artist"],
+            "title": "Local Song", "album": "LP", "url": "file:///music/song.flac", "length": 150000 * NS}
+    cache.mkdir(parents=True, exist_ok=True)
+    with gzip.open(cache / f"{wid}.9.json.gz", "wt", encoding="utf-8") as f:
+        json.dump({"metadata": meta, "lyrics": full_lyrics()}, f)
+    return meta
+
+
+class WaybarBinAndCacheTests(unittest.TestCase):
+    def test_xdg_cache_home_honored(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch_env(XDG_CACHE_HOME=td):
+                self.assertEqual(store._waybar_cache_dir(), Path(td) / "waybar-lyric")
+
+    def test_cache_dir_defaults_to_home_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch_env(XDG_CACHE_HOME=None, HOME=td):
+                self.assertEqual(store._waybar_cache_dir(), Path(td) / ".cache" / "waybar-lyric")
+
+    def test_bundled_bin_is_last_resort(self):
+        with tempfile.TemporaryDirectory() as td:
+            tools_dir = Path(td) / "tools"
+            bundled = make_exe(tools_dir / "waybar-lyric")
+            with patch_module_dir(tools_dir), patch_env(PATH="/nonexistent", HOME=td):
+                self.assertEqual(store._waybar_lyric_bin(), str(bundled))
+
+    def test_system_bin_wins_over_bundled(self):
+        with tempfile.TemporaryDirectory() as td:
+            tools_dir = Path(td) / "tools"
+            make_exe(tools_dir / "waybar-lyric")
+            system_dir = Path(td) / "bin"
+            system_bin = make_exe(system_dir / "waybar-lyric")
+            with patch_module_dir(tools_dir), patch_env(PATH=str(system_dir), HOME=td):
+                self.assertEqual(store._waybar_lyric_bin(), str(system_bin))
+
+    def test_no_bin_found(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch_module_dir(Path(td) / "tools"), patch_env(PATH="/nonexistent", HOME=td):
+                self.assertEqual(store._waybar_lyric_bin(), "")
+
+    def test_read_waybar_cache_via_xdg(self):
+        with tempfile.TemporaryDirectory() as td:
+            wid = "org.mpris.MediaPlayer2.vlc-Local Song"
+            write_waybar_cache(Path(td) / "xdg" / "waybar-lyric", wid)
+            empty_home = Path(td) / "home"
+            empty_home.mkdir()
+            with patch_env(XDG_CACHE_HOME=str(Path(td) / "xdg"), HOME=str(empty_home), PATH="/nonexistent"):
+                meta, lines = store.read_waybar_cache(wid, wait_s=0.5)
+            self.assertEqual(meta.get("title"), "Local Song")
+            self.assertTrue(lines)
 
 
 class CleanTitleTests(unittest.TestCase):

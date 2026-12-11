@@ -476,6 +476,18 @@ static bool resolve_waybar_lyric(char *out, size_t out_sz) {
         snprintf(out, out_sz, "%s/.local/bin/waybar-lyric", home);
         if (access(out, X_OK) == 0) return true;
     }
+    /* Last resort: copy bundled alongside this bridge binary by install.sh. */
+    char exe_path[2048];
+    ssize_t elen = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
+    if (elen > 0) {
+        exe_path[elen] = '\0';
+        char *slash = strrchr(exe_path, '/');
+        if (slash) {
+            *slash = '\0';
+            snprintf(out, out_sz, "%s/waybar-lyric", exe_path);
+            if (access(out, X_OK) == 0) return true;
+        }
+    }
     return false;
 }
 

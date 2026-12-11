@@ -21,7 +21,9 @@ Item {
     property string lyricsSaveDir: "~/.local/share/plasma-spicy-lyrics/lyrics"
     readonly property string effectiveSaveDir: saveLyrics ? (lyricsSaveDir.trim() !== "" ? lyricsSaveDir.trim() : "~/.local/share/plasma-spicy-lyrics/lyrics") : ""
 
-    readonly property string waybarLyricCmd: "$(command -v waybar-lyric || printf '%s' \"$HOME/.local/bin/waybar-lyric\")"
+    readonly property string waybarBundledPath: Qt.resolvedUrl("tools/waybar-lyric").toString().replace(/^file:\/\//, "")
+    // System waybar-lyric wins; the bundled copy (built by install.sh) is the last resort.
+    readonly property string waybarLyricCmd: "$(command -v waybar-lyric || { [ -x \"$HOME/.local/bin/waybar-lyric\" ] && printf '%s' \"$HOME/.local/bin/waybar-lyric\"; } || printf '%s' \"" + waybarBundledPath + "\")"
     readonly property string bridgePath: Qt.resolvedUrl("tools/lyricBridge").toString().replace(/^file:\/\//, "")
     readonly property string spotifyScriptPath: Qt.resolvedUrl("tools/spotifyDirect.py").toString().replace(/^file:\/\//, "")
     readonly property string storeScriptPath: Qt.resolvedUrl("tools/lyricsStore.py").toString().replace(/^file:\/\//, "")
