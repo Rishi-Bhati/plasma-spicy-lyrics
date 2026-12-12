@@ -6,15 +6,21 @@ import org.kde.kirigami as Kirigami
 // Full-screen ("Cinema") shell. Owns the window, keyboard controls, the
 // idle-controls fade and the top-right controls (theme picker, retry, exit —
 // shared by every theme); the actual look is delegated to a theme component
-// (ClassicCinemaTheme, MinimalCinemaTheme, ...), selected via the
+// (ClassicCinemaTheme, MinimalCinemaTheme, ChalkCinemaTheme), selected via the
 // "cinemaTheme" setting. Themes only affect this window.
 Window {
     id: win
 
     required property var backend
     required property var mainRoot
-    // "classic" (default) | "minimal" — anything unknown falls back to classic.
+    // A `value` from `themes` below — anything unknown falls back to the first (classic).
     property string cinemaTheme: "classic"
+    readonly property var themes: [
+        { label: i18n("Classic"), sublabel: i18n("Album art + full lyrics"), value: "classic", component: classicThemeComponent },
+        { label: i18n("Brat"), sublabel: i18n("Minimal — current word only"), value: "minimal", component: minimalThemeComponent },
+        { label: i18n("Chalk"), sublabel: i18n("Hand-drawn words that act"), value: "chalk", component: chalkThemeComponent }
+    ]
+    readonly property var activeTheme: themes.find(t => t.value === cinemaTheme) || themes[0]
 
     property bool controlsActive: true
 
@@ -105,7 +111,7 @@ Window {
 
     // Top-right chip colors: dark ink on the light Brat background, white on
     // the dark Classic one.
-    readonly property bool lightBackdrop: cinemaTheme === "minimal"
+    readonly property bool lightBackdrop: activeTheme.value === "minimal"
     readonly property color chipInk: lightBackdrop ? "#000000" : "#ffffff"
     function chipFill(alpha) {
         return lightBackdrop ? Qt.rgba(0, 0, 0, alpha * 0.8) : Qt.rgba(1, 1, 1, alpha);
@@ -118,7 +124,7 @@ Window {
 
     function setTheme(theme) {
         wakeControls();
-        themeChangeRequested(theme === "minimal" ? "minimal" : "classic");
+        themeChangeRequested(theme);
     }
 
     onClosing: function(close) {
@@ -213,7 +219,7 @@ Window {
 
         Loader {
             anchors.fill: parent
-            sourceComponent: win.cinemaTheme === "minimal" ? minimalThemeComponent : classicThemeComponent
+            sourceComponent: win.activeTheme.component
         }
 
         // Mouse wheel anywhere = lyric timing nudge (up: lyrics earlier, down: later; Shift
@@ -288,7 +294,7 @@ Window {
 
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
-                        text: win.cinemaTheme === "minimal" ? i18n("Brat") : i18n("Classic")
+                        text: win.activeTheme.label
                         color: win.chipInk
                         font.family: "Noto Sans"
                         font.pixelSize: 12
@@ -347,18 +353,14 @@ Window {
                         spacing: 2
 
                         Repeater {
-                            model: [
-                                { label: i18n("Classic"), sublabel: i18n("Album art + full lyrics"), value: "classic" },
-                                { label: i18n("Brat"), sublabel: i18n("Minimal — current word only"), value: "minimal" }
-                            ]
+                            model: win.themes
 
                             delegate: Rectangle {
                                 id: themeDelegate
 
                                 required property var modelData
 
-                                readonly property bool checked: win.cinemaTheme === modelData.value
-                                    || (modelData.value === "classic" && win.cinemaTheme !== "minimal")
+                                readonly property bool checked: win.activeTheme.value === modelData.value
 
                                 width: parent.width
                                 height: 44
@@ -577,6 +579,19 @@ Window {
             id: minimalThemeComponent
 
             MinimalCinemaTheme {
+                anchors.fill: parent
+                backend: win.backend
+                controlsActive: win.controlsActive
+                inInterlude: win.inInterlude
+                onCloseRequested: win.closeCinema()
+                onWakeRequested: win.wakeControls()
+            }
+        }
+
+        Component {
+            id: chalkThemeComponent
+
+            ChalkCinemaTheme {
                 anchors.fill: parent
                 backend: win.backend
                 controlsActive: win.controlsActive
