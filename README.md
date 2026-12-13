@@ -5,17 +5,25 @@
   In your taskbar, in a popup, or taking over the whole screen.
 </p>
 
-![The Word theme: lyrics typed into an old word processor on a CRT monitor, with a typo underlined in red](docs/word.jpg)
+![The Word theme playing STAY: lyrics are typed into an old word processor on a CRT monitor, "can't find nobody" is flagged as a double negation, the page turns, and the typo "heh" is corrected to "hey"](docs/word.webp)
 
-Play a song in almost any player and the words light up as they are sung. Go full screen and pick a theme that does something more fun than scrolling.
+Play a song in almost any player and the words light up as they are sung. **It works for 99% of songs**, with nothing to set up per song. Go full screen and pick a theme that does something more fun than scrolling.
 
 ## Themes
 
-| Classic | Brat | Chalk |
-| :---: | :---: | :---: |
-| ![Classic theme](docs/classic.jpg) | ![Brat theme](docs/brat.jpg) | ![Chalk theme](docs/chalk.jpg) |
+| Chalk | Brat |
+| :---: | :---: |
+| ![Chalk theme playing Earrings: hand-drawn words appear one by one](docs/chalk.webp) | ![Brat theme playing Bound 2: one word at a time on lime green](docs/brat.webp) |
+| *Earrings* by Malcolm Todd | *Bound 2* by Kanye West |
 
-- **Word** (pictured at the top): the song is typed into a 2003 word processor on a CRT monitor, filmed with a shaky camera. A few times per song it makes a typo, gets the red squiggle and goes back to fix it. A built-in grammar checker judges the lyrics in green: "She don't need no map" gets *Double Negation*. Grammar checking is English only and works offline.
+| Classic | Word |
+| :---: | :---: |
+| ![Classic theme playing Until I Found You: album art next to the scrolling lyrics](docs/classic.webp) | ![Word theme playing Beautiful Girls: "thougt" gets a red squiggle and is fixed](docs/word-typo.webp) |
+| *Until I Found You* by Stephen Sanchez | *Beautiful Girls* by Sean Kingston |
+
+The clip at the top is Word playing *STAY* by The Kid LAROI and Justin Bieber.
+
+- **Word**: the song is typed into a 2003 word processor on a CRT monitor, filmed with a shaky camera. A few times per song it makes a typo, gets the red squiggle and goes back to fix it. A built-in grammar checker judges the lyrics in green: "can't find nobody" gets *Double Negation: anybody*. Grammar checking is English only and works offline.
 - **Classic**: album art, blurred backdrop and the full scrolling lyric sheet.
 - **Brat**: one lowercase word on lime green. That's it.
 - **Chalk**: hand-drawn words in pastels picked from the album cover. They act out what they mean ("fall" drops, "love" beats), and some get a little doodle.
