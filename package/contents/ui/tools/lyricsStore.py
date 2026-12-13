@@ -6,10 +6,8 @@ Layout inside the store directory:
     .sync/<hash>.json             exact word-sync JSON {meta..., lines: [{time, line, words}]}
     .sync/index.json              aliases: "spotify:<id>" and "artist|title" -> <hash>
 
-Used as a module by spotifyDirect.py and as a CLI by LyricBackend.qml:
+Used as a module by lyricsFetch.py and spotifyDirect.py, and as a CLI by the widget:
     lyricsStore.py lookup --dir D --artist A --title T [--artists JSON] [--spotify-id ID] [--duration-ms N] [--url U]
-    lyricsStore.py save-waybar --dir D --id WAYBAR_ID [--force]
-    lyricsStore.py retry-waybar --id WAYBAR_ID
     lyricsStore.py stats --dir D
     lyricsStore.py offset-get --artist A --title T
     lyricsStore.py offset-set --artist A --title T --ms N      (N=0 forgets the song)
@@ -20,14 +18,10 @@ work even when saving lyrics is off): {"version": 1, "offsets": {"artist|title":
 """
 import argparse
 import fcntl
-import glob
-import gzip
 import hashlib
 import json
 import os
 import re
-import socket
-import subprocess
 import sys
 import time
 import unicodedata
@@ -39,16 +33,6 @@ DEFAULT_DIR = "~/.local/share/plasma-spicy-lyrics/lyrics"
 OFFSETS_FILE = "~/.local/share/plasma-spicy-lyrics/offsets.json"
 OFFSET_LIMIT_MS = 30000
 
-
-def _waybar_cache_dir() -> Path:
-    """waybar-lyric's cache directory: $XDG_CACHE_HOME, else ~/.cache (what Go's os.UserCacheDir
-    gives upstream), plus "waybar-lyric". Read from the environment on every call."""
-    base = os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")
-    return Path(base) / "waybar-lyric"
-
-
-# Import-time snapshot of _waybar_cache_dir(), kept for backward compat; new code calls the function.
-WAYBAR_CACHE_DIR = _waybar_cache_dir()
 
 # ---- Title / artist normalisation --------------------------------------------
 
@@ -90,8 +74,32 @@ def norm_text(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+_VERSION_RES = {name: re.compile(rx, re.IGNORECASE) for name, rx in {
+    "live": r"\blive\b|\bunplugged\b|\bin concert\b",
+    "remix": r"\bremix(?:ed)?\b|\bmashup\b|\bbootleg\b|\bvip mix\b|\bclub mix\b",
+    "acoustic": r"\bacoustic\b|\bstripped\b|\bpiano version\b",
+    "instrumental": r"\binstrumental\b|\bkaraoke\b|\bbacking track\b",
+    "speed": r"\bsped[ -]?up\b|\bspeed up\b|\bslowed\b|\bnightcore\b|\breverb\b|\b8d\b|\blo-?fi\b",
+    "cover": r"\bcover\b|\btribute\b|\bmade famous\b",
+    "demo": r"\bdemo\b",
+    "rerecorded": r"\b\w+['’]s version\b|\bre-?recorded\b",
+}.items()}
+
+
+def version_tags(title: str) -> set:
+    """Which version of a song this is. Such words only count outside the actual name ("Live
+    Forever" is not a live version)."""
+    extra = " ".join(re.findall(r"[(\[（]([^)\]）]*)[)\]）]", title or ""))
+    extra += " " + " ".join(re.split(r"\s+[-–—|]\s+", title or "")[1:])
+    return {name for name, rx in _VERSION_RES.items() if rx.search(extra)}
+
+
 def track_key(artist: str, title: str) -> str:
-    return norm_text(primary_artist(artist)) + "|" + norm_text(clean_title(title))
+    clean = clean_title(title)
+    # clean_title() drops "(Acoustic Version)" and the like; that is a different recording, which
+    # must not share its lyrics and timing with the original.
+    lost = version_tags(title) - version_tags(clean)
+    return norm_text(primary_artist(artist)) + "|" + norm_text(clean) + "".join("#" + t for t in sorted(lost))
 
 
 def spotify_id_from(value: str) -> str:
@@ -301,6 +309,17 @@ def parse_lrc(text: str):
                 lines.append({"time": ts, "line": " ".join(p for p in plain if p), "words": words})
             else:
                 lines.append({"time": ts, "line": content})
+    try:
+        shift = int(float(meta.get("offset") or 0) * 1_000_000)  # [offset:+500] = half a second earlier
+    except ValueError:
+        shift = 0
+    if shift:
+        for l in lines[1:]:
+            l["time"] = max(0, l["time"] - shift)
+            for w in l.get("words") or []:
+                for k in ("start", "end"):
+                    if w[k] > 0:
+                        w[k] = max(0, w[k] - shift)
     lines.sort(key=lambda x: x["time"])
     return lines, meta
 
@@ -317,8 +336,20 @@ def _load_sync(base: Path, h: str):
     return None
 
 
+def _keep_own_file(path: Path, existing):
+    """Lyrics the user wrote or edited are moved aside before they are replaced."""
+    try:
+        ours = existing and path.name == existing.get("lrcFile") \
+            and path.read_text(encoding="utf-8", errors="replace") == to_lrc(existing["lines"], existing)
+        if path.exists() and not ours:
+            os.replace(path, path.with_name(path.name + ".bak"))
+    except (OSError, KeyError, ValueError):
+        pass
+
+
 def save(store_dir, lines, title: str, artist: str, artists=None, album: str = "", duration_ms: int = 0,
-         spotify_id: str = "", source: str = "", force: bool = False) -> dict:
+         spotify_id: str = "", source: str = "", force: bool = False, trusted: bool = False,
+         fetcher: int = 0) -> dict:
     """Persist lyrics. Returns {"saved": bool, "reason"?, "lrc"?, "sync"?}.
 
     Without force, an existing copy is only replaced when the new lyrics are at least as good
@@ -364,6 +395,9 @@ def save(store_dir, lines, title: str, artist: str, artists=None, album: str = "
             "spotifyId": sid or (existing or {}).get("spotifyId", ""),
             "source": source,
             "savedAt": int(time.time()),
+            "checkedAt": int(time.time()) if fetcher else 0,
+            "trusted": bool(trusted),
+            "fetcher": int(fetcher),
             "lrcFile": lrc_name,
             "quality": q,
         }
@@ -374,6 +408,7 @@ def save(store_dir, lines, title: str, artist: str, artists=None, album: str = "
                 (base / old_lrc).unlink()
             except Exception:
                 pass
+        _keep_own_file(base / lrc_name, existing)
         _atomic_write(base / lrc_name, to_lrc(lines, {"title": title, "artist": display_artist, "album": album, "durationMs": duration_ms}))
         _atomic_write(_sync_dir(base) / f"{h}.json", json.dumps(dict(meta, lines=lines), ensure_ascii=False, separators=(",", ":")))
 
@@ -386,8 +421,36 @@ def save(store_dir, lines, title: str, artist: str, artists=None, album: str = "
     return {"saved": True, "lrc": str(base / lrc_name), "sync": str(_sync_dir(base) / f"{h}.json"), "quality": q}
 
 
+def mark_checked(store_dir, h: str, trusted: bool):
+    """Remember that a saved copy was compared with what is online now."""
+    base = resolve_dir(store_dir)
+    if not h:
+        return
+    with _locked(base):
+        data = _load_sync(base, h)
+        if data:
+            data.update(checkedAt=int(time.time()), trusted=bool(trusted))
+            _atomic_write(_sync_dir(base) / f"{h}.json", json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
 def _duration_ok(entry_ms: int, want_ms: int) -> bool:
-    return entry_ms <= 0 or want_ms <= 0 or abs(entry_ms - want_ms) <= 10000
+    return entry_ms <= 0 or want_ms <= 0 or abs(entry_ms - want_ms) <= 5000
+
+
+def _stored(base: Path, h: str, data: dict) -> dict:
+    """A saved song. If its .lrc was edited after we wrote it, the user's edit is what counts."""
+    lrc = base / str(data.get("lrcFile") or "")
+    try:
+        if data.get("lrcFile") and lrc.stat().st_mtime > float(data.get("savedAt") or 0) + 5:
+            text = lrc.read_text(encoding="utf-8", errors="replace")
+            if text != to_lrc(data["lines"], data):
+                lines, _m = parse_lrc(text)
+                if _real_lines(lines):
+                    return {"lines": lines, "file": str(lrc), "source": "lrc-file", "meta": _meta(data)}
+    except OSError:
+        pass
+    return {"lines": data["lines"], "file": str(_sync_dir(base) / f"{h}.json"), "source": "store",
+            "meta": dict(_meta(data), hash=h)}
 
 
 def _lookup_lrc_files(base: Path, keys, duration_ms: int):
@@ -431,7 +494,7 @@ def lookup(store_dir, title: str, artist: str, artists=None, spotify_id: str = "
         if h:
             data = _load_sync(base, h)
             if data:
-                return {"lines": data["lines"], "file": str(_sync_dir(base) / f"{h}.json"), "source": "store", "meta": _meta(data)}
+                return _stored(base, h, data)
 
     artist_cands = []
     for a in list(artists or []) + [artist]:
@@ -450,7 +513,7 @@ def lookup(store_dir, title: str, artist: str, artists=None, spotify_id: str = "
                 continue
             data = _load_sync(base, h)
             if data and _duration_ok(int(data.get("durationMs") or 0), int(duration_ms or 0)):
-                return {"lines": data["lines"], "file": str(_sync_dir(base) / f"{h}.json"), "source": "store", "meta": _meta(data)}
+                return _stored(base, h, data)
 
     return _lookup_lrc_files(base, keys, duration_ms)
 
@@ -466,104 +529,6 @@ def stats(store_dir) -> dict:
     lrc = len(list(base.glob("*.lrc")))
     sync = len([p for p in _sync_dir(base).glob("*.json") if p.name != "index.json"])
     return {"dir": str(base), "lrc": lrc, "sync": sync, "count": max(lrc, sync)}
-
-
-# ---- waybar-lyric (MPRIS path) helpers ------------------------------------------
-
-def _waybar_cache_files(waybar_id: str):
-    if not waybar_id:
-        return []
-    pattern = str(_waybar_cache_dir() / (glob.escape(waybar_id) + ".*.json.gz"))
-    files = glob.glob(pattern)
-    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return files
-
-
-def read_waybar_cache(waybar_id: str, wait_s: float = 3.0):
-    """Returns (metadata, lines) for a waybar-lyric track id, reading its cache (or `export`)."""
-    deadline = time.monotonic() + max(0.0, wait_s)
-    while True:
-        for path in _waybar_cache_files(waybar_id):
-            try:
-                with gzip.open(path, "rt", encoding="utf-8") as f:
-                    data = json.load(f)
-                lines = data.get("lyrics") or []
-                if _real_lines(lines):
-                    return data.get("metadata") or {}, lines
-            except Exception:
-                continue
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.4)
-    exe = _waybar_lyric_bin()
-    if exe:
-        try:
-            res = subprocess.run([exe, "-q", "export", "-f", "json", waybar_id], capture_output=True, text=True, timeout=6)
-            data = json.loads(res.stdout or "{}")
-            lines = data.get("lyrics") or []
-            if _real_lines(lines):
-                return data.get("metadata") or {}, lines
-        except Exception:
-            pass
-    return None, None
-
-
-def _waybar_lyric_bin():
-    """Path of a waybar-lyric we can run, or "" if there is none. A system copy wins (as in
-    install.sh); the copy install.sh bundles next to this file is only the last resort."""
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        p = os.path.join(d, "waybar-lyric")
-        if os.access(p, os.X_OK):
-            return p
-    p = os.path.expanduser("~/.local/bin/waybar-lyric")
-    if os.access(p, os.X_OK):
-        return p
-    p = Path(__file__).resolve().parent / "waybar-lyric"
-    return str(p) if os.access(p, os.X_OK) else ""
-
-
-def save_from_waybar(store_dir, waybar_id: str, force: bool = False) -> dict:
-    meta, lines = read_waybar_cache(waybar_id)
-    if not lines:
-        return {"saved": False, "reason": "no-waybar-cache"}
-    artists = meta.get("artists") or ([meta.get("artist")] if meta.get("artist") else [])
-    return save(
-        store_dir,
-        lines,
-        title=meta.get("title") or "",
-        artist=meta.get("artist") or "",
-        artists=artists,
-        album=meta.get("album") or "",
-        duration_ms=int(meta.get("length") or 0) // 1_000_000,
-        spotify_id=meta.get("url") or "",
-        source="waybar-lyric",
-        force=force,
-    )
-
-
-def is_online(timeout: float = 1.5) -> bool:
-    for host in ("lrclib.net", "1.1.1.1"):
-        try:
-            with socket.create_connection((host, 443), timeout=timeout):
-                return True
-        except OSError:
-            continue
-    return False
-
-
-def retry_waybar(waybar_id: str) -> dict:
-    """Drop waybar-lyric's cached copy of one track so a bridge restart refetches it online.
-    Does nothing while offline, so a retry never loses the only copy."""
-    online = is_online()
-    removed = 0
-    if online:
-        for p in _waybar_cache_files(waybar_id):
-            try:
-                os.unlink(p)
-                removed += 1
-            except OSError:
-                pass
-    return {"online": online, "removed": removed}
 
 
 # ---- Per-song timing offsets ------------------------------------------------------------
@@ -658,16 +623,6 @@ def _cli(argv=None) -> int:
     lk.add_argument("--duration-ms", type=int, default=0)
     lk.add_argument("--tag", default="")
 
-    sw = sub.add_parser("save-waybar")
-    sw.add_argument("--dir", default=DEFAULT_DIR)
-    sw.add_argument("--id", required=True)
-    sw.add_argument("--force", action="store_true")
-    sw.add_argument("--tag", default="")
-
-    rw = sub.add_parser("retry-waybar")
-    rw.add_argument("--id", required=True)
-    rw.add_argument("--tag", default="")
-
     st = sub.add_parser("stats")
     st.add_argument("--dir", default=DEFAULT_DIR)
     st.add_argument("--tag", default="")
@@ -703,10 +658,6 @@ def _cli(argv=None) -> int:
             out = {"found": bool(res)}
             if res:
                 out.update({"lines": res["lines"], "file": res["file"], "source": res["source"]})
-        elif a.cmd == "save-waybar":
-            out = save_from_waybar(a.dir, a.id, a.force)
-        elif a.cmd == "retry-waybar":
-            out = retry_waybar(a.id)
         elif a.cmd == "stats":
             out = stats(a.dir)
             out["offsets"] = count_offsets()

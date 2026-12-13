@@ -11,6 +11,12 @@ Item {
     property color accentColor: "#ffffff"
     property color dominantColor: "#14161b"
 
+    // White, unless the panel is light
+    readonly property color ink: Kirigami.Theme.textColor.hslLightness < 0.5 ? Kirigami.Theme.textColor : "#ffffff"
+    function inkAlpha(alpha) {
+        return Qt.rgba(ink.r, ink.g, ink.b, alpha);
+    }
+
     readonly property bool isIdle: !backend.hasTrack
     readonly property bool shouldHide: Plasmoid.configuration.hideWhenIdle && isIdle
     readonly property int fixedWidth: shouldHide ? 0 : Plasmoid.configuration.panelWidth
@@ -27,6 +33,11 @@ Item {
     // keep the sung word near that edge instead of in the middle.
     readonly property real focusAnchor: alignLeft ? 0.15 : (alignRight ? 0.85 : 0.45)
 
+    // Can anybody see this? Nothing in here moves with the lyrics otherwise.
+    readonly property bool live: visible && Window.window !== null && Window.window.visible
+        && !(mainRoot.cinemaOpen && mainRoot.cinemaScreen === Screen.name)
+    readonly property double posNs: live ? backend.displayPosNs : 0
+
     // Line shown in the panel. Hands off to the next line a little early (once the current
     // line's last word has started) so the incoming line is fully in when its first word starts.
     readonly property int shownLineIndex: {
@@ -40,13 +51,14 @@ Item {
         const curTokens = cur ? cur.tokens : [];
         const lastTok = (curTokens && curTokens.length > 0) ? curTokens[curTokens.length - 1] : null;
         const lastStarted = !lastTok
-            || backend.displayPosNs >= Math.max(lastTok.startNs, lastTok.endNs - 120000000);
-        return (lastStarted && backend.displayPosNs >= next.timeNs - 140000000) ? idx + 1 : idx;
+            || posNs >= Math.max(lastTok.startNs, lastTok.endNs - 120000000);
+        return (lastStarted && posNs >= next.timeNs - 140000000) ? idx + 1 : idx;
     }
     readonly property var currentLine: (shownLineIndex >= 0 && shownLineIndex < backend.lines.length)
         ? backend.lines[shownLineIndex]
         : null
-    readonly property bool showWordLyrics: backend.alt === "lyric" && currentLine !== null && currentLine.tokens && currentLine.tokens.length > 0
+    // ("music": the clock is still in the pause before the line that is already fading in)
+    readonly property bool showWordLyrics: (backend.alt === "lyric" || backend.alt === "music") && currentLine !== null && currentLine.tokens && currentLine.tokens.length > 0
 
     // Constant fixed size so the taskbar never shifts as lyric lines change
     visible: !shouldHide
@@ -182,15 +194,15 @@ Item {
                             id: wordLine
                             anchors.verticalCenter: parent.verticalCenter
                             tokens: slot.line ? slot.line.tokens : []
-                            displayPosNs: root.backend.displayPosNs
+                            displayPosNs: root.posNs
                             lineActive: true
                             isPastLine: false
                             singleLine: true
                             fontFamily: "Noto Sans"
                             fontSize: root.fontSizeCfg
                             fontWeight: Font.Bold
-                            baseColor: Qt.rgba(1, 1, 1, 0.36)
-                            litColor: "#ffffff"
+                            baseColor: root.inkAlpha(0.36)
+                            litColor: root.ink
                             accentColor: "#ffffff"
                             enableGlow: true
                             glowStrength: 0.85
@@ -230,14 +242,10 @@ Item {
                             width: 4
                             height: 4
                             radius: 2
-                            color: "#ffffff"
-                            SequentialAnimation on opacity {
-                                running: backend.alt === "music" && backend.isPlaying
-                                loops: Animation.Infinite
-                                PauseAnimation { duration: index * 180 }
-                                NumberAnimation { from: 0.25; to: 1.0; duration: 480; easing.type: Easing.InOutSine }
-                                NumberAnimation { from: 1.0; to: 0.25; duration: 480; easing.type: Easing.InOutSine }
-                            }
+                            color: root.ink
+                            // On the lyric clock: an animation of its own would run at the full
+                            // refresh rate of the screen
+                            opacity: 0.625 - 0.375 * Math.cos((root.posNs / 1e9 - index * 0.18) * 2 * Math.PI / 0.96)
                         }
                     }
                 }
@@ -246,17 +254,16 @@ Item {
                     anchors.verticalCenter: parent.verticalCenter
                     width: Math.min(implicitWidth, Math.max(40, lyricViewport.width - (backend.alt === "music" ? 26 : 0)))
                     elide: Text.ElideRight
+                    textFormat: Text.PlainText
                     font.family: "Noto Sans"
                     font.pixelSize: root.fontSizeCfg
                     font.weight: Font.DemiBold
-                    color: Qt.rgba(1, 1, 1, backend.hasTrack ? 0.90 : 0.55)
+                    color: root.inkAlpha(backend.hasTrack ? 0.90 : 0.55)
                     text: {
                         if (!backend.hasTrack) {
                             return "♪ Lyrics";
                         }
-                        const trackLabel = backend.title !== ""
-                            ? (backend.artist !== "" ? backend.title + " • " + backend.artist : backend.title)
-                            : backend.fallbackText;
+                        const trackLabel = backend.artist !== "" ? backend.title + " • " + backend.artist : backend.title;
                         if (backend.alt === "getting") {
                             return trackLabel + "  (syncing…)";
                         }

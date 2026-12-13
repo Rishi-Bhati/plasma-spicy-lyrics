@@ -7,7 +7,7 @@
             }
         ],
         "Category": "Multimedia",
-        "Description": "Synced word-by-word lyrics in your KDE Plasma taskbar powered by waybar-lyric",
+        "Description": "Synced word-by-word lyrics in your KDE Plasma taskbar, from many lyric sources at once",
         "EnabledByDefault": true,
         "Icon": "media-playback-start",
         "Id": "com.local.spicylyrics",

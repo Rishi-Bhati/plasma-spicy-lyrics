@@ -14,6 +14,7 @@ KCM.SimpleKCM {
     property alias cfg_panelFontSize: panelFontSizeSpin.value
     property string cfg_panelTextAlign
     property string cfg_cinemaTheme
+    property int cfg_maxFps
     property alias cfg_hideWhenIdle: hideWhenIdleCheck.checked
     property alias cfg_lyricOffsetMs: lyricOffsetSpin.value
     property alias cfg_spotifyEnabled: spotifyEnabledCheck.checked
@@ -234,6 +235,22 @@ KCM.SimpleKCM {
             }
         }
 
+        ComboBox {
+            Kirigami.FormData.label: i18n("Animation:")
+            model: [
+                { text: i18n("30 fps (saves the most power)"), value: 30 },
+                { text: i18n("60 fps"), value: 60 },
+                { text: i18n("Every frame of the screen"), value: 0 }
+            ]
+            textRole: "text"
+            valueRole: "value"
+            currentIndex: {
+                const idx = model.findIndex(item => item.value === root.cfg_maxFps);
+                return idx >= 0 ? idx : 1;
+            }
+            onActivated: root.cfg_maxFps = currentValue
+        }
+
         CheckBox {
             id: hideWhenIdleCheck
             Kirigami.FormData.label: i18n("Behavior:")
@@ -320,7 +337,7 @@ KCM.SimpleKCM {
             opacity: 0.75
             text: {
                 const info = root.lyricsStoreInfo !== "" ? root.lyricsStoreInfo + " — " : "";
-                return info + i18n("Lyrics are saved as \"Artist - Title.lrc\" (plus exact word timing in .sync/) and are loaded from here first, even with no internet. Retry Sync refetches online and updates the saved copy.");
+                return info + i18n("Lyrics are saved as \"Artist - Title.lrc\" (plus exact word timing in .sync/) and are loaded from here first, even with no internet. If a song shows the wrong lyrics, the retry button fetches them from another source and updates the saved copy. You can edit the .lrc files; if one is replaced, your version is kept as .lrc.bak.");
             }
         }
 

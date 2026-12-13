@@ -28,6 +28,10 @@
     <entry name="lyricOffsetMs" type="Int">
       <default>60</default>
     </entry>
+    <entry name="maxFps" type="Int">
+      <label>Highest frame rate of the lyric animation (0 = that of the screen)</label>
+      <default>60</default>
+    </entry>
     <entry name="hideWhenIdle" type="Bool">
       <default>false</default>
     </entry>

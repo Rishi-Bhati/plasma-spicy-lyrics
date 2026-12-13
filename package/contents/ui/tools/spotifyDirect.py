@@ -1,49 +1,30 @@
 #!/usr/bin/env python3
 import base64
-import concurrent.futures
-import gzip
 import hashlib
 import http.server
 import json
 import os
-import re
+import queue
 import secrets
-import select
 import signal
-import socket
-import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 import threading
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import lyricsStore as store  # noqa: E402
+import lyricsFetch as fetch  # noqa: E402
+from wsClient import SimpleWS  # noqa: E402
 
 DATA_DIR = Path.home() / ".local" / "share" / "plasma-spicy-lyrics"
 TOKEN_FILE = DATA_DIR / "spotify_token.json"
-CACHE_DIR = Path.home() / ".cache" / "plasma-spicy-lyrics" / "spotify"
 SCOPES = "user-read-playback-state user-read-currently-playing user-modify-playback-state user-read-playback-position"
-USER_AGENT = "plasma-spicy-lyrics/1.0"
+USER_AGENT = fetch.USER_AGENT
 
-YOULYPLUS_HOSTS = [
-    "https://lyricsplus.binimum.org",
-    "https://lyricsplus.prjktla.my.id",
-    "https://lyricsplus.prjktla.workers.dev",
-    "https://lyricsplus-seven.vercel.app",
-]
-
-# Foreground (currently playing) provider requests get their own pool so queue prefetching
-# can never starve them; background prefetch requests use a small separate pool.
-FG_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="fg")
-BG_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="bg")
-PREFETCH_EXEC = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
-CACHE_VERSION = 2
 TOKEN_LOCK = threading.Lock()
 
 g_stop = False
@@ -227,518 +208,33 @@ def run_oauth(client_id: str, client_secret: str, redirect_uri: str) -> int:
     return 0
 
 
-# ---- Minimal stdlib RFC 6455 WebSocket client -------------------------------
+# ---- Lyrics -------------------------------------------------------------------
 
-class SimpleWS:
-    def __init__(self, url: str):
-        u = urllib.parse.urlparse(url)
-        host = u.hostname or "127.0.0.1"
-        port = u.port or 80
-        path = u.path or "/"
-        if u.query:
-            path += "?" + u.query
+class LyricJob:
+    """Looks up one track in the background. Messages (see lyricsFetch.get_lyrics) end up in
+    `messages`; a newer track cancels it."""
 
-        self.sock = socket.create_connection((host, port), timeout=5)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            "Upgrade: websocket\r\n"
-            "Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        ).encode("ascii")
-        self.sock.sendall(req)
+    def __init__(self, track_id: str, song: "fetch.Song", store_dir: str, force=False, skip=()):
+        self.track_id = track_id
+        self.messages = queue.Queue()
+        self.final = False
+        self.cancelled = False
+        threading.Thread(target=self._run, args=(song, store_dir, force, skip), daemon=True).start()
 
-        buf = b""
-        while b"\r\n\r\n" not in buf and len(buf) < 4096:
-            chunk = self.sock.recv(1024)
-            if not chunk:
-                raise ConnectionError("WebSocket handshake closed")
-            buf += chunk
-        if b" 101 " not in buf.split(b"\r\n", 1)[0]:
-            raise ConnectionError("WebSocket handshake rejected")
-        self.sock.settimeout(None)
-
-    def send_text(self, text: str):
-        self._send_frame(0x1, text.encode("utf-8"))
-
-    def _send_frame(self, opcode: int, payload: bytes):
-        n = len(payload)
-        hdr = bytearray([0x80 | (opcode & 0x0F)])
-        if n < 126:
-            hdr.append(0x80 | n)
-        elif n <= 0xFFFF:
-            hdr.append(0x80 | 126)
-            hdr.extend(struct.pack("!H", n))
-        else:
-            hdr.append(0x80 | 127)
-            hdr.extend(struct.pack("!Q", n))
-        mask = os.urandom(4)
-        hdr.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self.sock.sendall(bytes(hdr) + masked)
-
-    def _recv_exact(self, n: int) -> bytes:
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                raise ConnectionError("WebSocket closed")
-            buf.extend(chunk)
-        return bytes(buf)
-
-    def poll_messages(self, timeout_s: float):
-        msgs = []
-        deadline = time.monotonic() + timeout_s
-        while not g_stop:
-            rem = max(0.0, deadline - time.monotonic())
-            r, _, _ = select.select([self.sock], [], [], rem)
-            if not r:
-                break
-            hdr = self._recv_exact(2)
-            opcode = hdr[0] & 0x0F
-            masked = (hdr[1] & 0x80) != 0
-            plen = hdr[1] & 0x7F
-            if plen == 126:
-                plen = struct.unpack("!H", self._recv_exact(2))[0]
-            elif plen == 127:
-                plen = struct.unpack("!Q", self._recv_exact(8))[0]
-            mask = self._recv_exact(4) if masked else b""
-            payload = self._recv_exact(plen) if plen else b""
-            if masked and payload:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            if opcode == 0x8:
-                raise ConnectionError("WebSocket closed by server")
-            elif opcode == 0x9:
-                self._send_frame(0xA, payload)
-            elif opcode == 0x1:
-                msgs.append(payload.decode("utf-8", errors="replace"))
-            deadline = 0.0  # drain any already-buffered frames without sleeping again
-        return msgs
-
-    def close(self):
+    def _run(self, song, store_dir, force, skip):
         try:
-            self.sock.close()
+            fetch.get_lyrics(song, self.messages.put, store_dir, force, skip,
+                             cancelled=lambda: self.cancelled or g_stop)
         except Exception:
-            pass
+            self.messages.put({"status": "missing", "final": True})
 
-
-# ---- Lyric parsing & scoring (matching waybar-lyric formats) -----------------
-
-def parse_ts_ns(s: str) -> int:
-    s = (s or "").strip()
-    if not s:
-        return 0
-    if s.endswith("s") and ":" not in s:
-        return int(float(s[:-1]) * 1_000_000_000)
-    parts = s.split(":")
-    try:
-        if len(parts) == 3:
-            return int((int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])) * 1_000_000_000)
-        if len(parts) == 2:
-            return int((int(parts[0]) * 60 + float(parts[1])) * 1_000_000_000)
-        return int(float(s) * 1_000_000_000)
-    except ValueError:
-        return 0
-
-
-def parse_ttml(xml_text: str):
-    if not xml_text or "<tt" not in xml_text:
-        return []
-    root = ET.fromstring(xml_text)
-    lines = [{"time": 0, "line": ""}]
-    for p in root.iter():
-        if not p.tag.endswith("}p") and p.tag != "p":
-            continue
-        p_begin = parse_ts_ns(p.attrib.get("begin", ""))
-        words = []
-        text_parts = []
-        spans = [c for c in p if c.tag.endswith("}span") or c.tag == "span"]
-        if spans:
-            if p.text and p.text.strip():
-                text_parts.append(p.text.strip())
-            for idx, sp in enumerate(spans):
-                role = ""
-                for k, v in sp.attrib.items():
-                    if k.endswith("role"):
-                        role = v
-                if role == "x-bg":
-                    continue
-                wtxt = "".join(sp.itertext())
-                if not wtxt:
-                    continue
-                sb = parse_ts_ns(sp.attrib.get("begin", "")) or p_begin
-                se = parse_ts_ns(sp.attrib.get("end", ""))
-                tail = sp.tail or ""
-                has_space = bool(tail and not tail.strip() and " " in tail) or wtxt.endswith(" ")
-                words.append({"start": sb, "end": se if se > sb else 0, "word": wtxt})
-                text_parts.append(wtxt.strip())
-                if (has_space or (idx + 1 < len(spans) and not wtxt.endswith("-"))) and not wtxt.endswith(" "):
-                    words.append({"start": -1, "end": -1, "word": " "})
-                if tail.strip():
-                    text_parts.append(tail.strip())
-            line_text = " ".join(x for x in text_parts if x).strip()
-        else:
-            line_text = "".join(p.itertext()).strip()
-        if line_text or words:
-            entry = {"time": p_begin, "line": line_text}
-            if words:
-                entry["words"] = words
-            lines.append(entry)
-    lines.sort(key=lambda x: x["time"])
-    return lines
-
-
-LRC_TAG_RE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\]")
-ENH_WORD_RE = re.compile(r"<(\d+):(\d+(?:\.\d+)?)>([^<]*)")
-
-
-def parse_lrc(text: str):
-    lines = [{"time": 0, "line": ""}]
-    for raw in (text or "").splitlines():
-        tags = list(LRC_TAG_RE.finditer(raw))
-        if not tags:
-            continue
-        content = LRC_TAG_RE.sub("", raw).strip()
-        for m in tags:
-            ts = int((int(m.group(1)) * 60 + float(m.group(2))) * 1_000_000_000)
-            ewords = list(ENH_WORD_RE.finditer(content))
-            if ewords:
-                words = []
-                plain = []
-                for wi, wm in enumerate(ewords):
-                    wt = wm.group(3)
-                    ws = int((int(wm.group(1)) * 60 + float(wm.group(2))) * 1_000_000_000)
-                    if wi > 0 and wt.startswith(" "):
-                        words.append({"start": -1, "end": -1, "word": " "})
-                        wt = wt.lstrip(" ")
-                    if wt:
-                        words.append({"start": ws, "end": 0, "word": wt})
-                        plain.append(wt.strip())
-                lines.append({"time": ts, "line": " ".join(plain), "words": words})
-            else:
-                lines.append({"time": ts, "line": content})
-    lines.sort(key=lambda x: x["time"])
-    return lines
-
-
-def parse_lyricsfile(text: str):
-    # Minimal parser for lrclib YAML lyricsfile (lines + optional word start_ms/end_ms)
-    lines = [{"time": 0, "line": ""}]
-    cur_line = None
-    cur_word = None
-    in_lines = False
-    for raw in (text or "").splitlines():
-        if raw.startswith("lines:"):
-            in_lines = True
-            continue
-        if not in_lines:
-            continue
-        if raw.startswith("- text:"):
-            if cur_word and cur_line is not None:
-                cur_line["words"].append(cur_word)
-                cur_word = None
-            if cur_line is not None:
-                lines.append(cur_line)
-            val = raw[7:].strip().strip("'\"")
-            cur_line = {"time": 0, "line": val, "words": []}
-        elif cur_line is not None:
-            s = raw.strip()
-            if s.startswith("start_ms:") and cur_word is None:
-                cur_line["time"] = int(float(s.split(":", 1)[1].strip()) * 1_000_000)
-            elif s.startswith("- text:"):
-                if cur_word:
-                    cur_line["words"].append(cur_word)
-                wval = s[7:].strip().strip("'\"").replace("''", "'")
-                cur_word = {"start": 0, "end": 0, "word": wval}
-            elif cur_word is not None and s.startswith("start_ms:"):
-                cur_word["start"] = int(float(s.split(":", 1)[1].strip()) * 1_000_000)
-            elif cur_word is not None and s.startswith("end_ms:"):
-                cur_word["end"] = int(float(s.split(":", 1)[1].strip()) * 1_000_000)
-    if cur_word and cur_line is not None:
-        cur_line["words"].append(cur_word)
-    if cur_line is not None:
-        lines.append(cur_line)
-    for l in lines:
-        if not l.get("words"):
-            l.pop("words", None)
-    return lines
-
-
-YRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
-YRC_WORD_RE = re.compile(r"\((\d+),(\d+),\d+\)([^\(]*)")
-
-
-def parse_yrc(text: str):
-    lines = [{"time": 0, "line": ""}]
-    for raw in (text or "").splitlines():
-        m = YRC_LINE_RE.match(raw.strip())
-        if not m:
-            continue
-        ts = int(m.group(1)) * 1_000_000
-        rest = m.group(3)
-        words = []
-        txt_parts = []
-        for wm in YRC_WORD_RE.finditer(rest):
-            ws = int(wm.group(1)) * 1_000_000
-            wd = int(wm.group(2)) * 1_000_000
-            wt = wm.group(3)
-            if wt == " ":
-                words.append({"start": -1, "end": -1, "word": " "})
-            elif wt:
-                words.append({"start": ws, "end": ws + wd, "word": wt})
-                txt_parts.append(wt)
-        entry = {"time": ts, "line": "".join(txt_parts).strip()}
-        if words:
-            entry["words"] = words
-        lines.append(entry)
-    lines.sort(key=lambda x: x["time"])
-    return lines
-
-
-def str_sim(a: str, b: str) -> float:
-    a, b = store.norm_text(a), store.norm_text(b)
-    if a == b:
-        return 1.0
-    if not a or not b:
-        return 0.0
-    if len(a) < len(b):
-        a, b = b, a
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a):
-        cur = [i + 1]
-        for j, cb in enumerate(b):
-            cur.append(min(prev[j + 1] + 1, cur[j] + 1, prev[j] + (0 if ca == cb else 1)))
-        prev = cur
-    dist = prev[-1]
-    thresh = max(len(a), len(b)) // 2
-    if dist > thresh or thresh == 0:
-        return 0.0
-    score = 1.0 - dist / thresh
-    if a.startswith(b) or b.startswith(a):
-        score = min(1.0, score + 0.1)
-    return score
-
-
-def title_sim(want: str, got: str) -> float:
-    return max(str_sim(want, got), str_sim(store.clean_title(want), store.clean_title(got)))
-
-
-def artist_sim(want: str, got: str) -> float:
-    return max(str_sim(want, got), str_sim(store.primary_artist(want), store.primary_artist(got)))
-
-
-def dur_sim(a_ms: float, b_ms: float) -> float:
-    if a_ms <= 0 or b_ms <= 0:
-        return 0.0
-    return max(0.0, 1.0 - abs(a_ms - b_ms) / 7000.0)
-
-
-def word_sync_score(lines) -> float:
-    return store.word_sync_ratio(lines)
-
-
-def evaluate(lines, dur_ms: int, match: float):
-    """Score a candidate, or None when it is clearly partial/broken (too few lines, lyrics that
-    stop well before the song ends, or lyrics that run far past it)."""
-    if not lines or not store.is_complete(lines, dur_ms):
-        return None
-    q = store.quality(lines, dur_ms)
-    cov = min(q["coverage"] / 0.75, 1.0) if dur_ms > 0 else 1.0
-    return match * 1.0 + cov * 1.0 + q["wordSync"] * 0.8 + min(q["lines"], 25) / 25.0 * 0.4
-
-
-def fetch_json(url: str, headers=None, timeout: float = 4.0):
-    hdrs = {"User-Agent": USER_AGENT}
-    if headers:
-        hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def fetch_ttml_provider(url: str, dur_ms: int, timeout: float = 4.0):
-    data = fetch_json(url, timeout=timeout)
-    lines = parse_ttml(data.get("ttml", ""))
-    sc = evaluate(lines, dur_ms, 0.8)
-    return (sc, lines, url.split("/")[2]) if sc is not None else None
-
-
-def fetch_lrclib(title: str, artist: str, album: str, dur_ms: int, timeout: float = 4.0):
-    qs = urllib.parse.urlencode({"track_name": title, "artist_name": artist})
-    items = fetch_json(f"https://lrclib.net/api/search?{qs}", timeout=timeout)
-    best = None
-    for it in items or []:
-        if not it.get("syncedLyrics") and not it.get("lyricsfile"):
-            continue
-        match = (
-            dur_sim(dur_ms, float(it.get("duration", 0)) * 1000.0) * 2.0
-            + title_sim(title, it.get("trackName", "")) * 2.0
-            + artist_sim(artist, it.get("artistName", ""))
-            + str_sim(album, it.get("albumName", "")) * 0.5
-        ) / 5.5
-        if match <= 0.5:
-            continue
-        try:
-            lines = parse_lyricsfile(it["lyricsfile"]) if it.get("lyricsfile") else parse_lrc(it["syncedLyrics"])
-        except Exception:
-            continue
-        sc = evaluate(lines, dur_ms, match)
-        if sc is not None and (best is None or sc > best[0]):
-            best = (sc, lines, "lrclib")
-    return best
-
-
-def fetch_netease(title: str, artist: str, album: str, dur_ms: int, timeout: float = 2.5):
-    hdrs = {"Referer": "https://music.163.com"}
-    qs = urllib.parse.urlencode({"s": f"{title} {artist}", "type": "1", "limit": "6"})
-    res = fetch_json(f"https://music.163.com/api/search/get?{qs}", headers=hdrs, timeout=timeout)
-    songs = (res.get("result") or {}).get("songs") or []
-    cands = []
-    for s in songs:
-        artists_str = ", ".join(a.get("name", "") for a in (s.get("artists") or []))
-        match = (
-            dur_sim(dur_ms, float(s.get("duration", 0))) * 2.0
-            + title_sim(title, s.get("name", "")) * 2.0
-            + artist_sim(artist, artists_str)
-        ) / 5.0
-        if match > 0.5:
-            cands.append((match, s))
-    cands.sort(key=lambda x: x[0], reverse=True)
-    best = None
-    for match, s in cands[:2]:
-        sh = fetch_json(
-            f"https://music.163.com/api/song/lyric/v1?id={s.get('id')}&cp=false&lv=0&tv=0&rv=0&kv=0&yv=0&ytv=0&yrv=0",
-            headers=hdrs,
-            timeout=timeout,
-        )
-        if sh.get("pureMusic"):
-            continue
-        yrc_txt = (sh.get("yrc") or {}).get("lyric", "")
-        lrc_txt = (sh.get("lrc") or {}).get("lyric", "")
-        lines = parse_yrc(yrc_txt) if yrc_txt.strip() else parse_lrc(lrc_txt)
-        sc = evaluate(lines, dur_ms, match)
-        if sc is not None and (best is None or sc > best[0]):
-            best = (sc, lines, "netease")
-    return best
-
-
-def _read_cache(cache_path: Path, dur_ms: int):
-    try:
-        with gzip.open(cache_path, "rt", encoding="utf-8") as f:
-            cached = json.load(f)
-        lines = cached.get("lines") or []
-        # Older caches may hold a partial match (e.g. 10 lines of a 3-minute song): ignore those.
-        if lines and store.is_complete(lines, dur_ms):
-            return lines
-    except Exception:
-        pass
-    return None
-
-
-def _write_cache(cache_path: Path, lines):
-    try:
-        tmp_path = cache_path.with_name(cache_path.name + ".tmp")
-        with gzip.open(tmp_path, "wt", encoding="utf-8") as f:
-            json.dump({"v": CACHE_VERSION, "lines": lines}, f)
-        tmp_path.replace(cache_path)
-    except Exception:
-        pass
-
-
-def _store_save(store_dir, lines, sp_id, title, artists, album, dur_ms, source, force=False):
-    if not store_dir or not lines:
-        return
-    try:
-        store.save(store_dir, lines, title=title, artist=(artists[0] if artists else ""), artists=artists,
-                   album=album, duration_ms=dur_ms, spotify_id=sp_id, source=source, force=force)
-    except Exception:
-        pass
-
-
-def get_lyrics_for_track(track_id: str, title: str, artists, album: str, dur_ms: int,
-                         bypass_cache: bool = False, pool=None, budget_s: float = 5.0, store_dir: str = ""):
-    """Returns (lines, origin) where origin is "store" | "cache" | "online" | ""."""
-    if isinstance(artists, str):
-        artists = [artists] if artists else []
-    artists = [a for a in (artists or []) if a]
-    artist = artists[0] if artists else ""
-    pool = pool or FG_POOL
-
-    # 1. Local saved lyrics first: zero network, works fully offline.
-    if store_dir and not bypass_cache:
-        try:
-            hit = store.lookup(store_dir, title, artist, artists, track_id, dur_ms)
-            if hit and hit.get("lines"):
-                return hit["lines"], "store"
-        except Exception:
-            pass
-
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_path = CACHE_DIR / f"{track_id}.json.gz"
-    if not bypass_cache and track_id and cache_path.exists():
-        cached = _read_cache(cache_path, dur_ms)
-        if cached:
-            _store_save(store_dir, cached, track_id, title, artists, album, dur_ms, "spotify-direct-cache")
-            return cached, "cache"
-
-    # 2. Online. Search with the cleaned title ("City Of Stars" instead of
-    #    'City Of Stars - From "La La Land" Soundtrack') and the primary artist.
-    ct = store.clean_title(title)
-    pa = store.primary_artist(artist)
-    dur_s = str(int(round(dur_ms / 1000))) if dur_ms > 0 else ""
-    q_yl = {"title": ct, "artist": pa, "album": album}
-    if dur_s:
-        q_yl["duration"] = dur_s
-    q_yl = urllib.parse.urlencode(q_yl)
-    q_bl = urllib.parse.urlencode({"song": ct, "artist": pa, "album": album})
-
-    pending = set()
-    for host in YOULYPLUS_HOSTS:
-        pending.add(pool.submit(fetch_ttml_provider, f"{host}/v1/ttml/get?{q_yl}", dur_ms, 4.0))
-    pending.add(pool.submit(fetch_ttml_provider, f"https://unison.boidu.dev/lyrics?{q_bl}", dur_ms, 4.0))
-    pending.add(pool.submit(fetch_lrclib, ct, pa, album, dur_ms, 4.0))
-    if ct != title:
-        pending.add(pool.submit(fetch_lrclib, title, artist, album, dur_ms, 4.0))
-    pending.add(pool.submit(fetch_netease, ct, pa, album, dur_ms, 2.5))
-
-    best = None
-    start = time.monotonic()
-    deadline = start + budget_s
-    while pending:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            break
-        done, pending = concurrent.futures.wait(pending, timeout=rem, return_when=concurrent.futures.FIRST_COMPLETED)
-        if not done:
-            break
-        for fut in done:
+    def drain(self):
+        out = []
+        while True:
             try:
-                r = fut.result()
-            except Exception:
-                r = None
-            if not r or not r[1]:
-                continue
-            if best is None or r[0] > best[0]:
-                best = r
-            q = store.quality(r[1], dur_ms)
-            if q["wordSync"] >= 0.5 and q["coverage"] >= 0.7:
-                # Complete word-synced lyrics: give a sibling a brief chance to beat it, then go.
-                deadline = min(deadline, time.monotonic() + 0.25)
-            else:
-                # Complete line-synced lyrics: wait a little longer for a word-synced provider.
-                deadline = min(deadline, max(time.monotonic() + 0.4, start + 2.0))
-    for fut in pending:
-        fut.cancel()
-
-    if not best:
-        return [], ""
-    lines = best[1]
-    if track_id:
-        _write_cache(cache_path, lines)
-    _store_save(store_dir, lines, track_id, title, artists, album, dur_ms, "spotify-direct:" + str(best[2]), force=bypass_cache)
-    return lines, "online"
+                out.append(self.messages.get_nowait())
+            except queue.Empty:
+                return out
 
 
 # ---- Spotify API client -----------------------------------------------------
@@ -788,52 +284,32 @@ def _track_meta(item: dict):
     )
 
 
-def _prefetch_worker(token_data: dict, client_secret: str, current_sp_id: str, not_found_ids: set,
-                     inflight: set, lock: threading.Lock, store_dir: str):
-    """Runs on PREFETCH_EXEC (one at a time); provider requests go to BG_POOL only."""
+def _song(item: dict) -> "fetch.Song":
+    title, artists, album, dur_ms = _track_meta(item)
+    return fetch.Song(title, artists, album, dur_ms, f"spotify:track:{item.get('id') or ''}")
+
+
+def _prefetch_worker(token_data: dict, client_secret: str, current_sp_id: str, not_found_ids: set, store_dir: str):
+    """Saves lyrics for the next two songs in the queue, so they are there when the songs start."""
     try:
         code, qdata, _ = spotify_api("GET", "/v1/me/player/queue", token_data, client_secret)
         if code != 200 or not qdata:
             return
-        targets = []
-        seen = {current_sp_id}
-        for qitem in qdata.get("queue") or []:
-            if not isinstance(qitem, dict) or qitem.get("type") != "track":
-                continue
-            qid = qitem.get("id") or ""
-            if not qid or qid in seen:
-                continue
-            seen.add(qid)
-            targets.append(qitem)
+        targets = {}
+        for item in qdata.get("queue") or []:
+            if isinstance(item, dict) and item.get("type") == "track" and item.get("id") not in (None, "", current_sp_id):
+                targets.setdefault(item["id"], item)
             if len(targets) >= 2:
                 break
-
-        for t in targets:
+        for qid, item in targets.items():
             if g_stop:
                 return
-            qid = t["id"]
-            t_title, t_artists, t_album, t_dur = _track_meta(t)
-            if store_dir and store.lookup(store_dir, t_title, t_artists[0] if t_artists else "", t_artists, qid, t_dur):
+            if qid in not_found_ids:
                 continue
-            cache_path = CACHE_DIR / f"{qid}.json.gz"
-            if cache_path.exists() and _read_cache(cache_path, t_dur):
-                if store_dir:
-                    get_lyrics_for_track(qid, t_title, t_artists, t_album, t_dur, False, BG_POOL, 8.0, store_dir)
-                continue
-            with lock:
-                if qid in not_found_ids or qid in inflight:
-                    continue
-                inflight.add(qid)
-            try:
-                res, _origin = get_lyrics_for_track(qid, t_title, t_artists, t_album, t_dur, False, BG_POOL, 8.0, store_dir)
-                if not res:
-                    with lock:
-                        not_found_ids.add(qid)
-            except Exception:
-                pass
-            finally:
-                with lock:
-                    inflight.discard(qid)
+            got = []
+            fetch.get_lyrics(_song(item), got.append, store_dir, cancelled=lambda: g_stop)
+            if got and got[-1]["status"] == "missing":
+                not_found_ids.add(qid)
     except Exception:
         pass
 
@@ -844,43 +320,126 @@ def _empty_tick(**extra):
     return json.dumps(msg)
 
 
-def run_bridge(ws_url: str, client_id: str, client_secret: str, store_dir: str = "") -> int:
-    ws = SimpleWS(ws_url)
-    ws.send_text(json.dumps({"type": "hello", "source": "spotify", "pid": os.getpid()}))
+class Track:
+    """What is playing, as last reported by the Web API."""
 
-    last_track_id = ""
-    cached_lines = []
-    lines_origin = ""
-    sent_lines_for = ""
+    def __init__(self, item, sp_id):
+        self.item = item
+        self.sp_id = sp_id
+        self.id = f"spotify-direct-{sp_id}"
+        self.title, self.artists, self.album, self.dur_ms = _track_meta(item)
+        self.lines = []
+        self.lyrics = {}          # last message about them, without the lines
+        self.lines_sent = False
+        self.job = None
+        self.skip = []            # sources the user rejected with Retry
+
+    def start_lyrics(self, store_dir, force=False):
+        if self.job:
+            self.job.cancelled = True
+        if force and self.lyrics.get("provider"):
+            self.skip.append(self.lyrics["provider"])
+        self.job = LyricJob(self.id, _song(self.item), store_dir, force, list(self.skip)) if self.sp_id else None
+
+    def update(self) -> bool:
+        """Takes in news from the lyric job. True if the widget should hear about it."""
+        news = self.job.drain() if self.job else []
+        for m in news:
+            if m["status"] == "found":
+                if m["lines"] is not self.lines:
+                    self.lines, self.lines_sent = m["lines"], False
+                self.lyrics = {k: v for k, v in m.items() if k != "lines"}
+                if m["final"] and m.get("provider") in self.skip:
+                    self.skip = []  # been through all of them: start over next time
+            elif not self.lines:
+                self.lyrics = m
+            if m["final"]:
+                self.job = None
+        return bool(news)
+
+
+def run_bridge(ws_url: str, client_id: str, client_secret: str, store_dir: str = "") -> int:
+    ws = SimpleWS(ws_url, lambda: g_stop)
+    ws.send_text(json.dumps({"type": "hello", "source": "spotify", "pid": os.getpid(), "key": ws.key}))
+
+    track = None
     not_found_ids = set()
-    prefetch_inflight = set()
-    state_lock = threading.Lock()
-    lyric_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="lyric")
-    lyric_future = None
-    lyric_future_id = ""
-    lyric_future_force = False
     last_queue_check = 0.0
-    prefetch_future = None
+    prefetch = None
     retry_until = 0.0
     fail_count = 0
     ctx = {"is_playing": None, "device_id": "", "disallows": {}}
+    standby = False  # the widget follows a player on this machine; only look ahead in the queue
+
+    def forget_track():
+        nonlocal track
+        if track and track.job:
+            track.job.cancelled = True
+        track = None
+        ctx["is_playing"] = None
 
     def handle_messages(msgs, token_data):
         """Process commands; returns the last meaningful action."""
+        nonlocal standby
         last = ""
         for raw in msgs:
             action, result = _handle_cmd(raw, token_data, client_secret, ctx)
             if result is not None:
                 ws.send_text(json.dumps(dict(result, type="cmd_result", source="spotify", action=action)))
-            if action:
-                last = action
+            if action in ("standby", "active"):
+                standby = action == "standby"
+            last = action or last
         return last
+
+    def send_track(device, is_playing, prog_ms):
+        images = (track.item.get("album") or {}).get("images") or []
+        artist = track.artists[0] if track.artists else ""
+        if track.lines:
+            alt = "lyric" if is_playing else "paused"
+        else:
+            alt = "getting" if track.job else "no_lyric"
+        payload = {
+            "type": "spotify_tick",
+            "source": "spotify",
+            "authNeeded": False,
+            "id": track.id,
+            "player": "spotify-direct",
+            "alt": alt,
+            "busy": track.job is not None and bool(track.skip),
+            "offline": track.lyrics.get("status") == "offline",
+            "percentage": int(round((prog_ms * 100.0) / track.dur_ms)) if track.dur_ms > 0 else 0,
+            "fromStore": track.lyrics.get("origin") in ("store", "file"),
+            "provider": track.lyrics.get("provider", ""),
+            "text": f"{artist} - {track.title}" if artist else track.title,
+            "info": {
+                "player": "spotify-direct",
+                "id": track.id,
+                "spotifyId": track.sp_id,
+                "title": track.title,
+                "artist": artist,
+                "artists": track.artists,
+                "album": track.album,
+                "cover": images[0].get("url", "") if images else "",
+                "url": track.item.get("uri") or "",
+                "device": device.get("name") or "",
+                "status": "Playing" if is_playing else "Paused",
+                "position": int(prog_ms * 1_000_000),
+                "length": track.dur_ms * 1_000_000,
+            },
+        }
+        if "offsetMs" in track.lyrics:
+            payload["offsetMs"] = track.lyrics["offsetMs"]
+        if track.lines and not track.lines_sent:
+            payload["lines"] = track.lines
+            track.lines_sent = True
+        ws.send_text(json.dumps(payload))
 
     try:
         while not g_stop:
             token_data = load_token(client_id)
             if not token_data:
-                ws.send_text(json.dumps({"type": "spotify_tick", "source": "spotify", "authNeeded": True, "id": "", "alt": ""}))
+                forget_track()
+                ws.send_text(_empty_tick(authNeeded=True))
                 ws.poll_messages(4.0)
                 continue
 
@@ -897,10 +456,7 @@ def run_bridge(ws_url: str, client_id: str, client_secret: str, store_dir: str =
                 # falls back to local MPRIS + saved lyrics instead of freezing on a stale state.
                 fail_count += 1
                 if fail_count >= 2:
-                    last_track_id = ""
-                    cached_lines = []
-                    sent_lines_for = ""
-                    ctx["is_playing"] = None
+                    forget_track()
                     ws.send_text(_empty_tick(offline=True))
                 handle_messages(ws.poll_messages(2.5), token_data)
                 continue
@@ -908,15 +464,18 @@ def run_bridge(ws_url: str, client_id: str, client_secret: str, store_dir: str =
             t1 = time.monotonic()
 
             if code == 429:
-                wait_s = int(hdrs.get("Retry-After", "5") or "5")
+                try:
+                    wait_s = int(hdrs.get("Retry-After") or 5)
+                except ValueError:
+                    wait_s = 5
                 retry_until = time.monotonic() + max(5, wait_s)
                 continue
 
-            if code == 204 or not state or not state.get("item") or state.get("currently_playing_type") != "track":
-                last_track_id = ""
-                cached_lines = []
-                sent_lines_for = ""
-                ctx["is_playing"] = None
+            if code != 200 or not state or not state.get("item") or state.get("currently_playing_type") != "track":
+                if code >= 500:  # a hiccup on their side says nothing about what is playing
+                    handle_messages(ws.poll_messages(2.0), token_data)
+                    continue
+                forget_track()
                 ctx["device_id"] = ""
                 ws.send_text(_empty_tick())
                 handle_messages(ws.poll_messages(3.0), token_data)
@@ -924,147 +483,64 @@ def run_bridge(ws_url: str, client_id: str, client_secret: str, store_dir: str =
 
             item = state["item"]
             sp_id = item.get("id") or ""
-            track_id = f"spotify-direct-{sp_id}"
-            title, artists, album, dur_ms = _track_meta(item)
-            artist = artists[0] if artists else ""
-            images = (item.get("album") or {}).get("images") or []
-            cover = images[0].get("url", "") if images else ""
-            prog_ms = int(state.get("progress_ms") or 0)
             is_playing = bool(state.get("is_playing"))
-            if is_playing:
-                prog_ms += int((t1 - t0) * 500)
+            # progress_ms was true about half a round trip before the answer arrived.
+            prog_ms = int(state.get("progress_ms") or 0) + (int((t1 - t0) * 500) if is_playing else 0)
             device = state.get("device") or {}
             ctx["is_playing"] = is_playing
             ctx["device_id"] = device.get("id") or ""
             ctx["disallows"] = (state.get("actions") or {}).get("disallows") or {}
 
-            track_just_changed = (track_id != last_track_id)
-            if track_just_changed:
-                last_track_id = track_id
-                cached_lines = []
-                lines_origin = ""
-                sent_lines_for = ""
-                if sp_id:
-                    # Saved lyrics / cache are read synchronously (no network) for an instant load.
-                    try:
-                        hit = store.lookup(store_dir, title, artist, artists, sp_id, dur_ms) if store_dir else None
-                        if hit and hit.get("lines"):
-                            cached_lines, lines_origin = hit["lines"], "store"
-                        elif (CACHE_DIR / f"{sp_id}.json.gz").exists():
-                            c = _read_cache(CACHE_DIR / f"{sp_id}.json.gz", dur_ms)
-                            if c:
-                                cached_lines, lines_origin = c, "cache"
-                                _store_save(store_dir, c, sp_id, title, artists, album, dur_ms, "spotify-direct-cache")
-                    except Exception:
-                        pass
-                if not cached_lines:
-                    with state_lock:
-                        skip = (sp_id in not_found_ids)
-                    if sp_id and not skip:
-                        lyric_future_id = track_id
-                        lyric_future_force = False
-                        lyric_future = lyric_executor.submit(
-                            get_lyrics_for_track, sp_id, title, artists, album, dur_ms, False, FG_POOL, 5.0, store_dir
-                        )
-                    else:
-                        lyric_future = None
-
-            if lyric_future is not None and not lyric_future.done():
-                try:
-                    lyric_future.result(timeout=0.05)
-                except Exception:
-                    pass
-
-            if lyric_future is not None and lyric_future.done():
-                if lyric_future_id == track_id:
-                    try:
-                        res_lines, origin = lyric_future.result()
-                        if res_lines:
-                            cached_lines, lines_origin = res_lines, origin
-                            sent_lines_for = ""
-                        elif not lyric_future_force or not cached_lines:
-                            with state_lock:
-                                not_found_ids.add(sp_id)
-                    except Exception:
-                        with state_lock:
-                            not_found_ids.add(sp_id)
-                lyric_future = None
+            changed = track is None or track.sp_id != sp_id or (not sp_id and track.title != item.get("name"))
+            if changed:
+                forget_track()
+                ctx["is_playing"] = is_playing
+                track = Track(item, sp_id)
+            if not standby and not track.job and not track.lyrics and sp_id not in not_found_ids:
+                track.start_lyrics(store_dir)
+                time.sleep(0.03)  # a saved copy is there by now
+            track.update()
 
             now_q = time.monotonic()
-            if sp_id and (track_just_changed or (is_playing and now_q - last_queue_check > 20.0))                     and (prefetch_future is None or prefetch_future.done()):
+            if sp_id and (changed or (is_playing and now_q - last_queue_check > 20.0)) \
+                    and (prefetch is None or not prefetch.is_alive()):
                 last_queue_check = now_q
-                prefetch_future = PREFETCH_EXEC.submit(
-                    _prefetch_worker, token_data, client_secret, sp_id, not_found_ids, prefetch_inflight, state_lock, store_dir
-                )
+                prefetch = threading.Thread(target=_prefetch_worker, daemon=True,
+                                            args=(token_data, client_secret, sp_id, not_found_ids, store_dir))
+                prefetch.start()
 
-            if lyric_future is not None and (not cached_lines or lyric_future_force):
-                alt = "getting"
-            elif cached_lines:
-                alt = "lyric" if is_playing else "paused"
-            else:
-                alt = "no_lyric"
+            send_track(device, is_playing, prog_ms)
 
-            pct = int(round((prog_ms * 100.0) / dur_ms)) if dur_ms > 0 else 0
-            payload = {
-                "type": "spotify_tick",
-                "source": "spotify",
-                "authNeeded": False,
-                "id": track_id,
-                "player": "spotify-direct",
-                "alt": alt,
-                "percentage": pct,
-                "fromStore": lines_origin == "store",
-                "text": f"{artist} - {title}" if artist else title,
-                "info": {
-                    "player": "spotify-direct",
-                    "id": track_id,
-                    "spotifyId": sp_id,
-                    "title": title,
-                    "artist": artist,
-                    "artists": artists,
-                    "album": album,
-                    "cover": cover,
-                    "url": item.get("uri") or "",
-                    "device": device.get("name") or "",
-                    "status": "Playing" if is_playing else "Paused",
-                    "position": prog_ms * 1_000_000,
-                    "length": dur_ms * 1_000_000,
-                },
-            }
-            if cached_lines and sent_lines_for != track_id:
-                payload["lines"] = cached_lines
-                sent_lines_for = track_id
-
-            ws.send_text(json.dumps(payload))
-
-            if lyric_future is not None:
-                poll_wait = 0.25
-            elif is_playing and dur_ms > 0 and (dur_ms - prog_ms) <= 2200:
+            if standby:
+                poll_wait = 8.0
+            elif is_playing and track.dur_ms > 0 and (track.dur_ms - prog_ms) <= 2200:
                 poll_wait = 0.55
             elif is_playing:
                 poll_wait = 1.2
             else:
                 poll_wait = 3.0
 
-            for raw in ws.poll_messages(poll_wait):
-                action = handle_messages([raw], token_data)
-                if action == "retry" and sp_id:
-                    # Bypass saved/cached copies, refetch online and overwrite the saved file.
-                    with state_lock:
-                        not_found_ids.discard(sp_id)
-                    lyric_future_id = track_id
-                    lyric_future_force = True
-                    lyric_future = lyric_executor.submit(
-                        get_lyrics_for_track, sp_id, title, artists, album, dur_ms, True, FG_POOL, 6.0, store_dir
-                    )
+            # Until the next poll: run commands, and pass lyrics on the moment they are found.
+            next_poll = time.monotonic() + poll_wait
+            while not g_stop:
+                rem = next_poll - time.monotonic()
+                if rem <= 0:
                     break
-                elif action in ("play-pause", "next", "previous", "seek"):
+                action = handle_messages(ws.poll_messages(min(rem, 0.1) if track.job else rem), token_data)
+                if action == "retry" and sp_id:
+                    not_found_ids.discard(sp_id)
+                    track.start_lyrics(store_dir, force=True)
+                elif action in ("play-pause", "play", "pause", "next", "previous", "seek"):
                     time.sleep(0.15)
                     break
-                elif action == "poll":
+                elif action in ("poll", "active"):
                     break
+                if track.update() or action == "retry":
+                    if track.lyrics.get("status") == "missing":
+                        not_found_ids.add(sp_id)
+                    send_track(device, is_playing, prog_ms + ((time.monotonic() - t1) * 1000 if is_playing else 0))
     finally:
-        lyric_executor.shutdown(wait=False)
+        forget_track()
         ws.close()
     return 0
 
@@ -1092,7 +568,7 @@ def exec_player_cmd(action: str, pos_ms: int, token_data: dict, client_secret: s
                 ctx["device_id"] = (st.get("device") or {}).get("id") or ""
                 ctx["disallows"] = (st.get("actions") or {}).get("disallows") or {}
             key = "pause" if playing else "play"
-        elif action in ("next", "previous", "seek"):
+        elif action in ("play", "pause", "next", "previous", "seek"):
             key = action
         else:
             return {"ok": False, "code": 0, "reason": "unknown-action"}
@@ -1129,7 +605,7 @@ def _handle_cmd(raw: str, token_data: dict, client_secret: str, ctx: dict):
     if obj.get("type") != "cmd":
         return "", None
     action = str(obj.get("action", ""))
-    if action in ("play-pause", "next", "previous", "seek"):
+    if action in ("play-pause", "play", "pause", "next", "previous", "seek"):
         return action, exec_player_cmd(action, int(obj.get("posMs", 0) or 0), token_data, client_secret, ctx)
     return action, None
 

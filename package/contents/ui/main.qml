@@ -35,6 +35,7 @@ PlasmoidItem {
     readonly property color effectiveDominant: "#14161b"
     readonly property alias backend: lyricBackend
     property bool cinemaOpen: false
+    readonly property string cinemaScreen: cinemaLoader.item ? cinemaLoader.item.screenName : ""
 
     LyricBackend {
         id: lyricBackend
@@ -44,10 +45,13 @@ PlasmoidItem {
         spotifyEnabled: Plasmoid.configuration.spotifyEnabled
         spotifyClientId: Plasmoid.configuration.spotifyClientId
         spotifyClientSecret: Plasmoid.configuration.spotifyClientSecret
-        spotifyRedirectUri: Plasmoid.configuration.spotifyRedirectUri
         saveLyrics: Plasmoid.configuration.saveLyrics
         lyricsSaveDir: Plasmoid.configuration.lyricsSaveDir
-        animationNeeded: main.expanded || main.cinemaOpen || !Plasmoid.configuration.hideWhenIdle || lyricBackend.hasTrack
+        maxFps: Plasmoid.configuration.maxFps
+        // Each view knows whether anybody can see it
+        animationNeeded: main.cinemaOpen
+            || Boolean(main.compactRepresentationItem && main.compactRepresentationItem.live)
+            || Boolean(main.fullRepresentationItem && main.fullRepresentationItem.live)
     }
 
     Loader {

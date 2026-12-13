@@ -1,24 +1,44 @@
-#define _POSIX_C_SOURCE 200809L
+/*
+ * lyricBridge: tells the widget what is playing, and presses the buttons.
+ *
+ *   lyricBridge <ws-url> [players,in,order,of,preference]
+ *
+ * Watches every MPRIS player on the session bus, picks the one that matters and reports it over the
+ * widget's WebSocket as {"type":"tick", ...} whenever something changes. No change, no message.
+ * The widget sends back {"cmd": "play"|"pause"|"next"|"previous"|"seek"|"sync", "player", "posMs",
+ * "seq"}; play and pause are checked afterwards and answered with {"type":"cmd_result", ...}.
+ */
+#define _GNU_SOURCE
 
-#include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <netdb.h>
-#include <netinet/in.h>
-#include <openssl/evp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(USE_ELOGIND)
+#include <elogind/sd-bus.h>
+#elif defined(USE_BASU)
+#include <basu/sd-bus.h>
+#else
+#include <systemd/sd-bus.h>
+#endif
+
+#define MPRIS "org.mpris.MediaPlayer2"
+#define MPRIS_PLAYER "org.mpris.MediaPlayer2.Player"
+#define MPRIS_PATH "/org/mpris/MediaPlayer2"
+#define PREFIX_LEN (sizeof(MPRIS))
+#define CALL_TIMEOUT_US (2 * 1000000ULL)
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -27,19 +47,12 @@ static void handle_sig(int sig) {
     g_stop = 1;
 }
 
+/* ---- WebSocket client ------------------------------------------------------------------ */
+
 static uint64_t monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
-}
-
-static uint64_t fnv1a_64(const char *data, size_t len) {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint8_t)data[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
 }
 
 static bool write_all(int fd, const void *buf, size_t len) {
@@ -169,14 +182,24 @@ static int connect_tcp(const char *host, const char *port, int timeout_ms) {
     return sock;
 }
 
+static void base64(const uint8_t *in, size_t len, char *out) {
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)in[i] << 16 | (i + 1 < len ? (uint32_t)in[i + 1] << 8 : 0) | (i + 2 < len ? in[i + 2] : 0);
+        *out++ = tbl[v >> 18 & 63];
+        *out++ = tbl[v >> 12 & 63];
+        *out++ = i + 1 < len ? tbl[v >> 6 & 63] : '=';
+        *out++ = i + 2 < len ? tbl[v & 63] : '=';
+    }
+    *out = '\0';
+}
+
 static bool ws_handshake(int sock, const char *host, const char *port, const char *path) {
     uint8_t nonce[16];
     random_bytes(nonce, sizeof(nonce));
 
-    char ws_key[64];
-    int klen = EVP_EncodeBlock((unsigned char *)ws_key, nonce, sizeof(nonce));
-    if (klen <= 0) return false;
-    ws_key[klen] = '\0';
+    char ws_key[32];
+    base64(nonce, sizeof(nonce), ws_key);
 
     char req[1024];
     int n = snprintf(req, sizeof(req),
@@ -245,333 +268,764 @@ static bool ws_send_text(int sock, const char *json, size_t len) {
     return ws_send_frame(sock, 0x1, json, len);
 }
 
-/* Returns: 1 if retry requested, 0 if ok/no retry, -1 on close/error */
-static int ws_handle_incoming(int sock) {
-    uint8_t hdr[2];
-    if (!read_exact(sock, hdr, 2, 1000)) return -1;
-
+/* Reads one frame. Returns its malloc'ed text ("" for control frames), or NULL once the socket is done. */
+static char *ws_read(int sock) {
+    uint8_t hdr[2], ext[8], mask[4] = {0};
+    if (!read_exact(sock, hdr, 2, 1000)) return NULL;
     uint8_t opcode = hdr[0] & 0x0f;
     bool masked = (hdr[1] & 0x80) != 0;
     uint64_t plen = hdr[1] & 0x7f;
-
-    if (plen == 126) {
-        uint8_t ext[2];
-        if (!read_exact(sock, ext, 2, 1000)) return -1;
-        plen = ((uint64_t)ext[0] << 8) | ext[1];
-    } else if (plen == 127) {
-        uint8_t ext[8];
-        if (!read_exact(sock, ext, 8, 1000)) return -1;
+    size_t next = plen == 126 ? 2 : (plen == 127 ? 8 : 0);
+    if (next) {
+        if (!read_exact(sock, ext, next, 1000)) return NULL;
         plen = 0;
-        for (int i = 0; i < 8; i++) plen = (plen << 8) | ext[i];
+        for (size_t i = 0; i < next; i++) plen = (plen << 8) | ext[i];
     }
-
-    uint8_t mask[4] = {0};
-    if (masked && !read_exact(sock, mask, 4, 1000)) return -1;
-
-    if (plen > 65536) return -1;
-
+    if (masked && !read_exact(sock, mask, 4, 1000)) return NULL;
+    if (plen > 65536) return NULL;
     char *payload = malloc((size_t)plen + 1);
-    if (!payload) return -1;
+    if (!payload) return NULL;
     if (plen > 0 && !read_exact(sock, payload, (size_t)plen, 1000)) {
         free(payload);
-        return -1;
+        return NULL;
     }
-    if (masked) {
-        for (size_t i = 0; i < (size_t)plen; i++) payload[i] ^= mask[i & 3];
-    }
+    for (size_t i = 0; masked && i < (size_t)plen; i++) payload[i] ^= (char)mask[i & 3];
     payload[plen] = '\0';
-
-    int ret = 0;
     if (opcode == 0x8) {
-        ret = -1;
-    } else if (opcode == 0x9) {
-        ws_send_frame(sock, 0xA, payload, (size_t)plen);
-    } else if (opcode == 0x1) {
-        if (strstr(payload, "\"retry\"") != NULL) ret = 1;
+        free(payload);
+        return NULL;
     }
-
-    free(payload);
-    return ret;
+    if (opcode == 0x9) ws_send_frame(sock, 0xA, payload, (size_t)plen);
+    if (opcode != 0x1) payload[0] = '\0';
+    return payload;
 }
 
-static bool check_online(void) {
-    static const char *hosts[] = { "1.1.1.1", "lrclib.net" };
-    for (size_t i = 0; i < 2; i++) {
-        int s = connect_tcp(hosts[i], "443", 1200);
-        if (s >= 0) {
-            close(s);
-            return true;
+/* ---- Text helpers ------------------------------------------------------------------------ */
+
+typedef struct {
+    char *s;
+    size_t len, cap;
+} Buf;
+
+static void buf_add(Buf *b, const char *s, size_t n) {
+    if (b->len + n + 1 > b->cap) {
+        size_t cap = (b->len + n + 1) * 2;
+        char *p = realloc(b->s, cap);
+        if (!p) abort();
+        b->s = p;
+        b->cap = cap;
+    }
+    memcpy(b->s + b->len, s, n);
+    b->len += n;
+    b->s[b->len] = '\0';
+}
+
+__attribute__((format(printf, 2, 3))) static void buf_fmt(Buf *b, const char *fmt, ...) {
+    char tmp[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n > 0) buf_add(b, tmp, (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1);
+}
+
+/* A JSON string, quotes included. D-Bus guarantees valid UTF-8. */
+static void buf_json(Buf *b, const char *s) {
+    buf_add(b, "\"", 1);
+    for (; s && *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            char e[2] = { '\\', (char)c };
+            buf_add(b, e, 2);
+        } else if (c < 0x20) {
+            buf_fmt(b, "\\u%04x", c);
+        } else {
+            buf_add(b, s, 1);
         }
     }
-    return false;
+    buf_add(b, "\"", 1);
 }
 
-/* Skip one JSON value starting at *p (points to first char of value). Returns pointer past value. */
-static const char *skip_json_value(const char *p) {
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+/* Value of a key in the flat JSON the widget sends (player names and numbers: nothing to unescape). */
+static bool json_field(const char *json, const char *key, char *out, size_t out_sz) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    out[0] = '\0';
+    const char *p = strstr(json, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    const char *end = ",}";
     if (*p == '"') {
         p++;
-        while (*p) {
-            if (*p == '\\' && p[1]) {
-                p += 2;
-            } else if (*p == '"') {
-                return p + 1;
-            } else {
-                p++;
-            }
-        }
-        return p;
+        end = "\"";
     }
-    if (*p == '{' || *p == '[') {
-        char open_c = *p;
-        char close_c = (open_c == '{') ? '}' : ']';
-        int depth = 0;
-        bool in_str = false;
-        while (*p) {
-            if (in_str) {
-                if (*p == '\\' && p[1]) {
-                    p += 2;
-                    continue;
-                }
-                if (*p == '"') in_str = false;
-            } else {
-                if (*p == '"') in_str = true;
-                else if (*p == open_c) depth++;
-                else if (*p == close_c) {
-                    depth--;
-                    if (depth == 0) return p + 1;
-                }
-            }
-            p++;
-        }
-        return p;
-    }
-    while (*p && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\n' && *p != '\r') p++;
-    return p;
+    size_t n = strcspn(p, end);
+    if (n >= out_sz) return false;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return true;
 }
 
-/* Extract a top-level string field value into out; returns true if found. */
-static bool extract_top_string(const char *json, const char *key, char *out, size_t out_sz) {
-    out[0] = '\0';
-    size_t klen = strlen(key);
-    const char *p = json;
-    while (*p && *p != '{') p++;
-    if (*p != '{') return false;
-    p++;
+static void set_str(char **dst, const char *src) {
+    char *n = strdup(src ? src : "");
+    if (!n) abort();
+    free(*dst);
+    *dst = n;
+}
 
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
-        if (*p == '}' || *p == '\0') break;
-        if (*p != '"') break;
-        const char *kstart = p + 1;
-        const char *kend = skip_json_value(p);
-        size_t found_klen = (kend > kstart) ? (size_t)(kend - 1 - kstart) : 0;
-        p = kend;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p != ':') break;
-        p++;
-        while (*p == ' ' || *p == '\t') p++;
-        const char *vstart = p;
-        const char *vend = skip_json_value(vstart);
-        if (found_klen == klen && memcmp(kstart, key, klen) == 0 && *vstart == '"' && vend >= vstart + 2) {
-            size_t vlen = (size_t)(vend - vstart - 2);
-            if (vlen >= out_sz) vlen = out_sz - 1;
-            memcpy(out, vstart + 1, vlen);
-            out[vlen] = '\0';
-            return true;
-        }
-        p = vend;
+/* ---- Players ------------------------------------------------------------------------------- */
+
+typedef enum { STOPPED, PAUSED, PLAYING } Status;
+static const char *const STATUS_NAME[] = { "Stopped", "Paused", "Playing" };
+
+typedef struct Player {
+    struct Player *next;
+    char *name;   /* org.mpris.MediaPlayer2.foo */
+    char *owner;  /* :1.23, signals come from this */
+    bool loaded;  /* properties have arrived at least once */
+    Status status;
+    uint64_t playing_since_ms;
+
+    char *title, *artist, *album, *cover, *url, *track_path, *text;
+    char *artists_json;
+    int64_t length_us;
+    int browser_pid;  /* plasma-browser-integration: the browser it speaks for */
+    bool can_seek;
+
+    /* Clock: at anchor_ms the song was at anchor_us. */
+    int64_t anchor_us;
+    uint64_t anchor_ms;
+    int64_t last_raw_us;
+    uint64_t last_raw_ms;
+    bool has_raw;
+    bool stepped;           /* Position only refreshes now and then (spotifast: once a second) */
+    uint64_t burst_until_ms; /* sample quickly until then, to catch the moment it refreshes */
+    uint64_t seek_hold_ms;  /* just seeked: ignore positions from before the jump until then */
+
+    sd_bus_slot *props_call, *pos_call;
+    bool props_again;       /* changed while a request was under way */
+    uint64_t props_due_ms, pos_due_ms;
+} Player;
+
+typedef struct {
+    Player *player;
+    Status want;
+    bool toggled;
+    uint64_t check_ms, give_up_ms;
+    char seq[24], action[16];
+} PendingCommand;
+
+static sd_bus *g_bus;
+static int g_sock = -1;
+static Player *g_players;
+static Player *g_current;
+static const char *g_prefer = "";
+static bool g_dirty = true;      /* something the widget should hear about */
+static uint64_t g_gone_ms;       /* when the current player stopped or left, 0 if it has not */
+static PendingCommand g_cmd;
+
+static int64_t position_now(const Player *p, uint64_t now) {
+    int64_t pos = p->anchor_us;
+    if (p->status == PLAYING) pos += (int64_t)(now - p->anchor_ms) * 1000;
+    if (pos < 0) pos = 0;
+    if (p->length_us > 0 && pos > p->length_us) pos = p->length_us;
+    return pos;
+}
+
+static void set_anchor(Player *p, int64_t us, uint64_t ms) {
+    p->anchor_us = us;
+    p->anchor_ms = ms;
+    if (p == g_current) g_dirty = true;
+}
+
+static void start_burst(Player *p, uint64_t now) {
+    p->burst_until_ms = now + 1600;
+    p->pos_due_ms = now;
+}
+
+/* One reading of Position. Many players refresh it only about once a second, so a reading is never
+ * ahead of the music but may be behind: the same value again, or one slightly in the past, says
+ * nothing new. The instant it changes is when it is exact. */
+static void on_position(Player *p, int64_t raw, uint64_t now) {
+    bool first = !p->has_raw;
+    bool same = p->has_raw && raw == p->last_raw_us;
+    uint64_t gap = now - p->last_raw_ms;
+    int64_t since = p->has_raw ? raw - p->last_raw_us : 0;
+    p->has_raw = true;
+    p->last_raw_us = raw;
+    p->last_raw_ms = now;
+
+    if (now < p->seek_hold_ms) {
+        int64_t off = raw - position_now(p, now);
+        if (off > 1500000 || off < -1500000) return;
+        p->seek_hold_ms = 0;
     }
-    return false;
+    if (p->status != PLAYING) {
+        if (raw != p->anchor_us) set_anchor(p, raw, now);
+        return;
+    }
+    if (first) {
+        set_anchor(p, raw, now);
+        return;
+    }
+    if (same) {
+        if (gap >= 15 && gap < 400) p->stepped = true;
+        /* Nothing for a long time: the player is buffering, and the lyrics should wait too. */
+        if (position_now(p, now) - raw > 2500000) set_anchor(p, raw, now);
+        return;
+    }
+    int64_t drift = raw - position_now(p, now);
+    int64_t slack = p->stepped ? 1150000 : 60000;
+    if (p->stepped && gap <= 120 && since > 120000 && since < 5000000) {
+        /* Caught it changing. */
+        if (drift > 25000 || drift < -25000) set_anchor(p, raw, now - gap / 2);
+    } else if (drift > 40000 || drift < -slack) {
+        set_anchor(p, raw, now);
+        if (p->stepped) start_burst(p, now);
+    }
+}
+
+static void request_props(Player *p);
+
+static int read_string_list(sd_bus_message *m, Buf *json, char **first) {
+    int n = 0, r = sd_bus_message_enter_container(m, 'a', "s");
+    if (r < 0) return r;
+    const char *s;
+    buf_add(json, "[", 1);
+    while ((r = sd_bus_message_read(m, "s", &s)) > 0) {
+        if (!*s) continue;
+        if (n++) buf_add(json, ",", 1);
+        else set_str(first, s);
+        buf_json(json, s);
+    }
+    buf_add(json, "]", 1);
+    return r < 0 ? r : sd_bus_message_exit_container(m);
 }
 
 typedef struct {
-    bool has_last_lines;
-    char last_id[256];
-    uint64_t last_lines_hash;
-} DedupState;
+    char *title, *artist, *album, *cover, *url, *track_path, *text, *artists_json;
+    int64_t length_us;
+    int browser_pid;
+} Meta;
 
-/* Transform raw waybar-lyric JSON: strip "tooltip", deduplicate "lines", inject "type":"tick". */
-static char *transform_tick(const char *json, size_t json_len, DedupState *dedup, const char *track_id, size_t *out_len) {
-    const char *p = json;
-    while (*p && *p != '{') p++;
-    if (*p != '{') return NULL;
-    p++;
-
-    char *out = malloc(json_len + 32);
-    if (!out) return NULL;
-    size_t o = 0;
-    memcpy(out, "{\"type\":\"tick\"", 14);
-    o = 14;
-
-    while (*p) {
-        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
-        if (*p == '}' || *p == '\0') break;
-        if (*p != '"') {
-            free(out);
-            return NULL;
-        }
-        const char *entry_start = p;
-        const char *kstart = p + 1;
-        const char *kend = skip_json_value(p);
-        size_t klen = (kend > kstart) ? (size_t)(kend - 1 - kstart) : 0;
-        p = kend;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p != ':') {
-            free(out);
-            return NULL;
-        }
-        p++;
-        while (*p == ' ' || *p == '\t') p++;
-        const char *vstart = p;
-        const char *vend = skip_json_value(vstart);
-
-        bool skip = false;
-        if (klen == 7 && memcmp(kstart, "tooltip", 7) == 0) {
-            skip = true;
-        } else if (klen == 5 && memcmp(kstart, "lines", 5) == 0 && *vstart == '[') {
-            uint64_t h = fnv1a_64(vstart, (size_t)(vend - vstart));
-            if (dedup->has_last_lines && strcmp(dedup->last_id, track_id) == 0 && dedup->last_lines_hash == h) {
-                skip = true;
-            } else {
-                dedup->has_last_lines = true;
-                snprintf(dedup->last_id, sizeof(dedup->last_id), "%s", track_id);
-                dedup->last_lines_hash = h;
-            }
-        }
-
-        if (!skip) {
-            out[o++] = ',';
-            size_t elen = (size_t)(vend - entry_start);
-            memcpy(out + o, entry_start, elen);
-            o += elen;
-        }
-        p = vend;
+/* Reads a variant holding a number of any type; some players send lengths as strings or doubles. */
+static int64_t read_number(sd_bus_message *m, const char *sig) {
+    int64_t v = 0;
+    if (sd_bus_message_enter_container(m, 'v', sig) < 0) return 0;
+    switch (sig[0]) {
+    case 'x': case 't': sd_bus_message_read_basic(m, sig[0], &v); break;
+    case 'i': { int32_t x = 0; sd_bus_message_read_basic(m, 'i', &x); v = x; break; }
+    case 'u': { uint32_t x = 0; sd_bus_message_read_basic(m, 'u', &x); v = x; break; }
+    case 'd': { double x = 0; sd_bus_message_read_basic(m, 'd', &x); v = (int64_t)x; break; }
+    case 's': { const char *x = ""; sd_bus_message_read_basic(m, 's', &x); v = strtoll(x, NULL, 10); break; }
+    default: sd_bus_message_skip(m, sig);
     }
-
-    out[o++] = '}';
-    out[o] = '\0';
-    *out_len = o;
-    return out;
+    sd_bus_message_exit_container(m);
+    return v;
 }
 
-static bool resolve_waybar_lyric(char *out, size_t out_sz) {
-    const char *path_env = getenv("PATH");
-    if (path_env) {
-        char *dup = strdup(path_env);
-        if (dup) {
-            char *save = NULL;
-            for (char *dir = strtok_r(dup, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
-                snprintf(out, out_sz, "%s/waybar-lyric", dir);
-                if (access(out, X_OK) == 0) {
-                    free(dup);
-                    return true;
-                }
+static void read_text(sd_bus_message *m, const char *sig, char **dst) {
+    const char *s = "";
+    if (sd_bus_message_enter_container(m, 'v', sig) < 0) return;
+    sd_bus_message_read_basic(m, sig[0], &s);
+    set_str(dst, s);
+    sd_bus_message_exit_container(m);
+}
+
+static int read_metadata(sd_bus_message *m, Meta *out) {
+    int r = sd_bus_message_enter_container(m, 'v', "a{sv}");
+    if (r < 0) return r;
+    if ((r = sd_bus_message_enter_container(m, 'a', "{sv}")) < 0) return r;
+    while ((r = sd_bus_message_enter_container(m, 'e', "sv")) > 0) {
+        const char *key = NULL, *sig = NULL;
+        char type;
+        if ((r = sd_bus_message_read(m, "s", &key)) < 0) return r;
+        if ((r = sd_bus_message_peek_type(m, &type, &sig)) < 0) return r;
+        bool str = sig && (!strcmp(sig, "s") || !strcmp(sig, "o"));
+        if (str && !strcmp(key, "xesam:title")) read_text(m, sig, &out->title);
+        else if (str && !strcmp(key, "xesam:album")) read_text(m, sig, &out->album);
+        else if (str && !strcmp(key, "xesam:url")) read_text(m, sig, &out->url);
+        else if (str && !strcmp(key, "xesam:asText")) read_text(m, sig, &out->text);
+        else if (str && !strcmp(key, "mpris:artUrl")) read_text(m, sig, &out->cover);
+        else if (str && !strcmp(key, "mpris:trackid")) read_text(m, sig, &out->track_path);
+        else if (sig && !strcmp(key, "mpris:length")) out->length_us = read_number(m, sig);
+        else if (sig && !strcmp(key, "kde:pid")) out->browser_pid = (int)read_number(m, sig);
+        else if (!strcmp(key, "xesam:artist") && str) {
+            read_text(m, sig, &out->artist);
+        } else if (!strcmp(key, "xesam:artist") && sig && !strcmp(sig, "as")) {
+            Buf j = {0};
+            if ((r = sd_bus_message_enter_container(m, 'v', "as")) < 0) return r;
+            if ((r = read_string_list(m, &j, &out->artist)) < 0) {
+                free(j.s);
+                return r;
             }
-            free(dup);
+            free(out->artists_json);
+            out->artists_json = j.s;
+            sd_bus_message_exit_container(m);
+        } else if ((r = sd_bus_message_skip(m, "v")) < 0) return r;
+        if ((r = sd_bus_message_exit_container(m)) < 0) return r;
+    }
+    sd_bus_message_exit_container(m);
+    return sd_bus_message_exit_container(m);
+}
+
+static bool take(char **dst, char **src) {
+    if (!*src) set_str(src, "");
+    bool changed = !*dst || strcmp(*dst, *src) != 0;
+    free(*dst);
+    *dst = *src;
+    *src = NULL;
+    return changed;
+}
+
+static void command_progress(uint64_t now);
+
+static int on_props(sd_bus_message *m, void *userdata, sd_bus_error *err) {
+    (void)err;
+    Player *p = userdata;
+    uint64_t now = monotonic_ms();
+    p->props_call = sd_bus_slot_unref(p->props_call);
+    p->props_due_ms = now + (p == g_current && p->status == PLAYING ? 1000 : 5000);
+
+    Meta meta = {0};
+    Status status = STOPPED;
+    int64_t pos = -1;
+    bool can_seek = true, ok = !sd_bus_message_is_method_error(m, NULL);
+    if (ok && sd_bus_message_enter_container(m, 'a', "{sv}") >= 0) {
+        while (ok && sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+            const char *key = NULL, *sig = NULL, *s = NULL;
+            char type;
+            ok = sd_bus_message_read(m, "s", &key) >= 0 && sd_bus_message_peek_type(m, &type, &sig) >= 0;
+            if (!ok) break;
+            if (!strcmp(key, "PlaybackStatus") && !strcmp(sig, "s")) {
+                ok = sd_bus_message_read(m, "v", "s", &s) >= 0;
+                if (ok) status = !strcmp(s, "Playing") ? PLAYING : (!strcmp(s, "Paused") ? PAUSED : STOPPED);
+            } else if (!strcmp(key, "Position")) {
+                pos = read_number(m, sig);
+            } else if (!strcmp(key, "CanSeek") && !strcmp(sig, "b")) {
+                int b = 1;
+                ok = sd_bus_message_read(m, "v", "b", &b) >= 0;
+                can_seek = b;
+            } else if (!strcmp(key, "Metadata") && !strcmp(sig, "a{sv}")) {
+                ok = read_metadata(m, &meta) >= 0;
+            } else {
+                ok = sd_bus_message_skip(m, "v") >= 0;
+            }
+            ok = ok && sd_bus_message_exit_container(m) >= 0;
         }
     }
-    const char *home = getenv("HOME");
-    if (home) {
-        snprintf(out, out_sz, "%s/.local/bin/waybar-lyric", home);
-        if (access(out, X_OK) == 0) return true;
-    }
-    /* Last resort: copy bundled alongside this bridge binary by install.sh. */
-    char exe_path[2048];
-    ssize_t elen = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (elen > 0) {
-        exe_path[elen] = '\0';
-        char *slash = strrchr(exe_path, '/');
-        if (slash) {
-            *slash = '\0';
-            snprintf(out, out_sz, "%s/waybar-lyric", exe_path);
-            if (access(out, X_OK) == 0) return true;
+    if (ok) {
+        bool was_playing = p->status == PLAYING;
+        if (!meta.artists_json) {
+            Buf j = {0};
+            buf_add(&j, "[", 1);
+            if (meta.artist && *meta.artist) buf_json(&j, meta.artist);
+            buf_add(&j, "]", 1);
+            meta.artists_json = j.s;
         }
+        bool song = take(&p->title, &meta.title);
+        song |= take(&p->artist, &meta.artist);
+        song |= take(&p->album, &meta.album);
+        song |= take(&p->url, &meta.url);
+        bool other = take(&p->cover, &meta.cover) | take(&p->artists_json, &meta.artists_json);
+        other |= p->length_us != meta.length_us;
+        take(&p->track_path, &meta.track_path);
+        take(&p->text, &meta.text);
+        p->length_us = meta.length_us;
+        p->browser_pid = meta.browser_pid;
+        p->can_seek = can_seek;
+        bool state = p->status != status || !p->loaded;
+        if (state && status != PLAYING && was_playing) {
+            p->anchor_us = position_now(p, now); /* freeze; the reading below corrects it */
+            p->anchor_ms = now;
+        }
+        if (state && status == PLAYING) {
+            p->playing_since_ms = now;
+            p->anchor_ms = now;
+            p->has_raw = false;
+        }
+        p->status = status;
+        p->loaded = true;
+        if (song) {
+            p->has_raw = false;
+            p->seek_hold_ms = 0;
+        }
+        if (pos >= 0) on_position(p, pos, now);
+        if ((song || state) && status == PLAYING) start_burst(p, now);
+        if ((song || other || state) && p == g_current) g_dirty = true;
     }
+    free(meta.title); free(meta.artist); free(meta.album); free(meta.cover);
+    free(meta.url); free(meta.track_path); free(meta.text); free(meta.artists_json);
+
+    if (p->props_again) {
+        p->props_again = false;
+        request_props(p);
+    }
+    command_progress(now);
+    return 0;
+}
+
+static void request_props(Player *p) {
+    if (p->props_call) {
+        p->props_again = true;
+        return;
+    }
+    sd_bus_message *m = NULL;
+    if (sd_bus_message_new_method_call(g_bus, &m, p->name, MPRIS_PATH, "org.freedesktop.DBus.Properties", "GetAll") >= 0) {
+        sd_bus_message_append(m, "s", MPRIS_PLAYER);
+        sd_bus_message_set_auto_start(m, 0);
+        sd_bus_call_async(g_bus, &p->props_call, m, on_props, p, CALL_TIMEOUT_US);
+    }
+    sd_bus_message_unref(m);
+    p->props_due_ms = monotonic_ms() + 5000; /* sooner for the current player, see main() */
+}
+
+static int on_position_reply(sd_bus_message *m, void *userdata, sd_bus_error *err) {
+    (void)err;
+    Player *p = userdata;
+    p->pos_call = sd_bus_slot_unref(p->pos_call);
+    const char *sig = NULL;
+    char type;
+    if (!sd_bus_message_is_method_error(m, NULL) && sd_bus_message_peek_type(m, &type, &sig) > 0 && type == 'v')
+        on_position(p, read_number(m, sig), monotonic_ms());
+    return 0;
+}
+
+static void request_position(Player *p) {
+    if (p->pos_call) return;
+    sd_bus_message *m = NULL;
+    if (sd_bus_message_new_method_call(g_bus, &m, p->name, MPRIS_PATH, "org.freedesktop.DBus.Properties", "Get") >= 0) {
+        sd_bus_message_append(m, "ss", MPRIS_PLAYER, "Position");
+        sd_bus_message_set_auto_start(m, 0);
+        sd_bus_call_async(g_bus, &p->pos_call, m, on_position_reply, p, CALL_TIMEOUT_US);
+    }
+    sd_bus_message_unref(m);
+}
+
+/* ---- Who is on the bus ------------------------------------------------------------------------ */
+
+static bool is_player_name(const char *name) {
+    return !strncmp(name, MPRIS ".", PREFIX_LEN) && strcmp(name + PREFIX_LEN, "playerctld") != 0;
+}
+
+static Player *find_player(const char *name) {
+    for (Player *p = g_players; p; p = p->next)
+        if (!strcmp(p->name, name)) return p;
+    return NULL;
+}
+
+static void add_player(const char *name, const char *owner) {
+    Player *p = find_player(name);
+    if (!p) {
+        p = calloc(1, sizeof(*p));
+        if (!p) abort();
+        set_str(&p->name, name);
+        p->next = g_players;
+        g_players = p;
+    }
+    set_str(&p->owner, owner);
+    request_props(p);
+}
+
+static void command_lost(void);
+
+static void remove_player(const char *name) {
+    for (Player **pp = &g_players; *pp; pp = &(*pp)->next) {
+        Player *p = *pp;
+        if (strcmp(p->name, name)) continue;
+        *pp = p->next;
+        if (g_current == p) g_current = NULL;
+        if (g_cmd.player == p) command_lost();
+        sd_bus_slot_unref(p->props_call);
+        sd_bus_slot_unref(p->pos_call);
+        free(p->name); free(p->owner); free(p->title); free(p->artist); free(p->album); free(p->cover);
+        free(p->url); free(p->track_path); free(p->text); free(p->artists_json);
+        free(p);
+        return;
+    }
+}
+
+static int on_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error *err) {
+    (void)userdata; (void)err;
+    const char *name, *old, *owner;
+    if (sd_bus_message_read(m, "sss", &name, &old, &owner) < 0 || !is_player_name(name)) return 0;
+    if (*owner) add_player(name, owner);
+    else remove_player(name);
+    return 0;
+}
+
+static int on_props_changed(sd_bus_message *m, void *userdata, sd_bus_error *err) {
+    (void)userdata; (void)err;
+    const char *sender = sd_bus_message_get_sender(m);
+    for (Player *p = g_players; p && sender; p = p->next)
+        if (p->owner && !strcmp(p->owner, sender)) request_props(p);
+    return 0;
+}
+
+static int on_seeked(sd_bus_message *m, void *userdata, sd_bus_error *err) {
+    (void)userdata; (void)err;
+    const char *sender = sd_bus_message_get_sender(m);
+    int64_t pos = 0;
+    if (!sender || sd_bus_message_read(m, "x", &pos) < 0) return 0;
+    uint64_t now = monotonic_ms();
+    for (Player *p = g_players; p; p = p->next) {
+        if (!p->owner || strcmp(p->owner, sender)) continue;
+        set_anchor(p, pos, now);
+        p->last_raw_us = pos;
+        p->last_raw_ms = now;
+        p->seek_hold_ms = now + 1200;
+        start_burst(p, now);
+    }
+    return 0;
+}
+
+/* Place in the user's list of preferred players; a large number when it is not there. */
+static int preference(const Player *p) {
+    const char *name = p->name + PREFIX_LEN;
+    const char *inst = strstr(name, ".instance");
+    size_t nlen = inst ? (size_t)(inst - name) : strlen(name);
+    int i = 0;
+    for (const char *s = g_prefer; *s; i++) {
+        while (*s == ' ' || *s == ',') s++;
+        size_t n = strcspn(s, ",");
+        size_t t = n;
+        while (t > 0 && s[t - 1] == ' ') t--;
+        if (t && t == nlen && !strncasecmp(s, name, t)) return i;
+        s += n;
+    }
+    return 1000;
+}
+
+static bool is_browser(const Player *p) {
+    static const char *const names[] = { "brave", "chrom", "firefox", "plasma-browser-integration", "vivaldi",
+                                         "opera", "edge", "msedge", "librewolf", "zen", "waterfox", "floorp", NULL };
+    for (int i = 0; names[i]; i++)
+        if (!strncasecmp(p->name + PREFIX_LEN, names[i], strlen(names[i]))) return true;
     return false;
 }
 
-static pid_t spawn_waybar_lyric(const char *bin_path, const char *players_csv, const char *profanity, int *out_fd) {
-    int pipefd[2];
-    if (pipe(pipefd) != 0) return -1;
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        return -1;
+/* Is this a song? Videos and reels in a browser have no album, so they are left alone unless the
+ * user asked for that player. */
+static bool is_music(const Player *p) {
+    if (!p->loaded || p->status == STOPPED || !*p->title || !*p->artist) return false;
+    if (is_browser(p) && !*p->album && preference(p) == 1000) return false;
+    /* The browser and Plasma's browser integration announce the same tab: keep the latter. */
+    const char *inst = strstr(p->name, ".instance");
+    if (inst && is_browser(p)) {
+        int pid = atoi(inst + 9);
+        for (const Player *q = g_players; q; q = q->next)
+            if (q != p && pid > 0 && q->browser_pid == pid && q->loaded && q->status != STOPPED && *q->title) return false;
     }
-
-    if (pid == 0) {
-        setpgid(0, 0);
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[1]);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-
-        char *argv_buf[64];
-        int argc = 0;
-        argv_buf[argc++] = (char *)bin_path;
-        argv_buf[argc++] = "-q";
-        argv_buf[argc++] = "-d";
-        argv_buf[argc++] = "-T";
-        argv_buf[argc++] = "-u";
-        argv_buf[argc++] = "100ms";
-
-        char *pdup = players_csv && players_csv[0] ? strdup(players_csv) : NULL;
-        if (pdup) {
-            char *save = NULL;
-            for (char *tok = strtok_r(pdup, ",", &save); tok && argc < 58; tok = strtok_r(NULL, ",", &save)) {
-                while (*tok == ' ') tok++;
-                size_t l = strlen(tok);
-                while (l > 0 && tok[l - 1] == ' ') tok[--l] = '\0';
-                if (l > 0) {
-                    argv_buf[argc++] = "-p";
-                    argv_buf[argc++] = tok;
-                }
-            }
-        }
-
-        if (profanity && (strcmp(profanity, "partial") == 0 || strcmp(profanity, "full") == 0)) {
-            argv_buf[argc++] = "-f";
-            argv_buf[argc++] = (char *)profanity;
-        }
-        argv_buf[argc] = NULL;
-
-        execv(bin_path, argv_buf);
-        _exit(127);
-    }
-
-    close(pipefd[1]);
-    int flags = fcntl(pipefd[0], F_GETFL, 0);
-    if (flags >= 0) fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
-    *out_fd = pipefd[0];
-    return pid;
+    return true;
 }
 
-static void kill_child(pid_t *pid, int *out_fd) {
-    if (*out_fd >= 0) {
-        close(*out_fd);
-        *out_fd = -1;
+static bool better(const Player *a, const Player *b) {
+    if (!b) return true;
+    if (a->status != b->status) return a->status > b->status; /* playing beats paused */
+    int pa = preference(a), pb = preference(b);
+    if (pa != pb) return pa < pb;
+    if (a == g_current || b == g_current) return a == g_current;  /* stay where we are */
+    return a->playing_since_ms > b->playing_since_ms;
+}
+
+static bool g_showing = false; /* the widget was last told about a song */
+
+static void choose_player(uint64_t now) {
+    Player *best = NULL;
+    for (Player *p = g_players; p; p = p->next)
+        if (is_music(p) && better(p, best)) best = p;
+    if (best) {
+        g_gone_ms = 0;
+    } else if (g_showing) {
+        /* Players often look stopped, or are gone, for a moment between two songs. */
+        if (!g_gone_ms) g_gone_ms = now;
+        if (now - g_gone_ms < 1500) return;
+        g_gone_ms = 0;
+        g_dirty = true;
     }
-    if (*pid > 0) {
-        kill(-(*pid), SIGKILL);
-        kill(*pid, SIGKILL);
-        waitpid(*pid, NULL, 0);
-        *pid = -1;
+    if (best != g_current) {
+        g_current = best;
+        g_dirty = true;
+        if (best && best->status == PLAYING) start_burst(best, now);
     }
+}
+
+/* ---- Talking to the widget ----------------------------------------------------------------------- */
+
+static void buf_field(Buf *b, const char *key, const char *value) {
+    buf_fmt(b, ",\"%s\":", key);
+    buf_json(b, value ? value : "");
+}
+
+static uint64_t hash_str(uint64_t h, const char *s) {
+    for (; s && *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ULL;
+    return (h ^ 0x1f) * 1099511628211ULL;
+}
+
+static void send_tick(uint64_t now) {
+    Buf b = {0};
+    const Player *p = g_current;
+    g_showing = p != NULL;
+    if (!p) {
+        buf_fmt(&b, "{\"type\":\"tick\",\"id\":\"\"}");
+    } else {
+        uint64_t h = 14695981039346656037ULL;
+        h = hash_str(hash_str(hash_str(hash_str(h, p->title), p->artist), p->album), p->url);
+        buf_fmt(&b, "{\"type\":\"tick\",\"id\":\"mpris-%016llx\"", (unsigned long long)h);
+        buf_field(&b, "player", p->name);
+        buf_fmt(&b, ",\"info\":{\"status\":\"%s\",\"position\":%lld,\"length\":%lld", STATUS_NAME[p->status],
+                (long long)position_now(p, now) * 1000, (long long)p->length_us * 1000);
+        buf_field(&b, "title", p->title);
+        buf_field(&b, "artist", p->artist);
+        buf_fmt(&b, ",\"artists\":");
+        buf_add(&b, p->artists_json, strlen(p->artists_json));
+        buf_field(&b, "album", p->album);
+        buf_field(&b, "cover", p->cover);
+        buf_field(&b, "url", p->url);
+        if (strchr(p->text, '[')) buf_field(&b, "text", p->text); /* synced lyrics from the file's tags */
+        buf_fmt(&b, "}}");
+    }
+    if (!ws_send_text(g_sock, b.s, b.len)) g_stop = 1;
+    free(b.s);
+}
+
+static void send_result(const char *action, const char *seq, bool ok, const char *error) {
+    Buf b = {0};
+    buf_fmt(&b, "{\"type\":\"cmd_result\",\"source\":\"mpris\",\"ok\":%s", ok ? "true" : "false");
+    buf_field(&b, "action", action);
+    buf_field(&b, "seq", seq);
+    buf_field(&b, "error", error);
+    buf_add(&b, "}", 1);
+    if (!ws_send_text(g_sock, b.s, b.len)) g_stop = 1;
+    free(b.s);
+}
+
+/* Fire and forget: what counts is the state the player reports afterwards. */
+static void call_player(Player *p, const char *method) {
+    sd_bus_message *m = NULL;
+    if (sd_bus_message_new_method_call(g_bus, &m, p->name, MPRIS_PATH, MPRIS_PLAYER, method) >= 0) {
+        sd_bus_message_set_expect_reply(m, 0);
+        sd_bus_send(g_bus, m, NULL);
+    }
+    sd_bus_message_unref(m);
+}
+
+/* Did Play/Pause work? Some players ignore Play or Pause but do understand PlayPause, so that is
+ * tried once before giving up. */
+static void command_progress(uint64_t now) {
+    PendingCommand *c = &g_cmd;
+    if (!c->player) return;
+    if (c->player->status == c->want || (c->want == PAUSED && c->player->status == STOPPED)) {
+        c->player = NULL;
+        send_result(c->action, c->seq, true, "");
+    } else if (now >= c->give_up_ms) {
+        c->player = NULL;
+        g_dirty = true;
+        send_result(c->action, c->seq, false, "the player did not react");
+    } else if (now >= c->check_ms) {
+        if (!c->toggled && now + 1500 >= c->give_up_ms) {
+            c->toggled = true;
+            call_player(c->player, "PlayPause");
+        }
+        c->check_ms = now + 250;
+        request_props(c->player);
+    }
+}
+
+static void command_lost(void) {
+    g_cmd.player = NULL;
+    send_result(g_cmd.action, g_cmd.seq, false, "the player quit");
+}
+
+static void seek_player(Player *p, int64_t us, uint64_t now) {
+    int64_t from = position_now(p, now);
+    if (p->length_us > 0 && us > p->length_us) us = p->length_us;
+    if (sd_bus_object_path_is_valid(p->track_path) && strcmp(p->track_path, "/org/mpris/MediaPlayer2/TrackList/NoTrack"))
+        sd_bus_call_method_async(g_bus, NULL, p->name, MPRIS_PATH, MPRIS_PLAYER, "SetPosition", NULL, NULL, "ox", p->track_path, us);
+    else
+        sd_bus_call_method_async(g_bus, NULL, p->name, MPRIS_PATH, MPRIS_PLAYER, "Seek", NULL, NULL, "x", us - from);
+    set_anchor(p, us, now);
+    p->seek_hold_ms = now + 1200;
+    start_burst(p, now);
+}
+
+static void handle_command(const char *json) {
+    char cmd[16], name[256], seq[24], pos[32];
+    uint64_t now = monotonic_ms();
+    if (!json_field(json, "cmd", cmd, sizeof(cmd))) return;
+    json_field(json, "player", name, sizeof(name));
+    json_field(json, "seq", seq, sizeof(seq));
+    json_field(json, "posMs", pos, sizeof(pos));
+    if (!strcmp(cmd, "sync")) {
+        g_dirty = true;
+        return;
+    }
+    /* Always the player the widget shows, never "whichever one is first". */
+    Player *p = *name ? find_player(name) : g_current;
+    if (!p || !p->loaded) {
+        send_result(cmd, seq, false, "the player is gone");
+        return;
+    }
+    if (!strcmp(cmd, "play") || !strcmp(cmd, "pause")) {
+        bool play = cmd[1] == 'l';
+        g_cmd = (PendingCommand){ .player = p, .want = play ? PLAYING : PAUSED, .check_ms = now + 150, .give_up_ms = now + 2800 };
+        snprintf(g_cmd.seq, sizeof(g_cmd.seq), "%s", seq);
+        snprintf(g_cmd.action, sizeof(g_cmd.action), "%s", cmd);
+        call_player(p, play ? "Play" : "Pause");
+        return;
+    }
+    if (!strcmp(cmd, "next")) call_player(p, "Next");
+    else if (!strcmp(cmd, "previous")) call_player(p, "Previous");
+    else if (!strcmp(cmd, "seek") && p->can_seek) seek_player(p, strtoll(pos, NULL, 10) * 1000, now);
+    else {
+        send_result(cmd, seq, false, "not supported by the player");
+        g_dirty = true;
+        return;
+    }
+    p->props_due_ms = now + 200;
+    send_result(cmd, seq, true, "");
+}
+
+/* ---- Main ------------------------------------------------------------------------------------------- */
+
+static int setup_bus(void) {
+    int r = sd_bus_open_user(&g_bus);
+    if (r < 0) return r;
+    const char *const common = "type='signal',path='" MPRIS_PATH "',";
+    char rule[512];
+    snprintf(rule, sizeof(rule), "%sinterface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='" MPRIS_PLAYER "'", common);
+    if ((r = sd_bus_add_match(g_bus, NULL, rule, on_props_changed, NULL)) < 0) return r;
+    snprintf(rule, sizeof(rule), "%sinterface='" MPRIS_PLAYER "',member='Seeked'", common);
+    if ((r = sd_bus_add_match(g_bus, NULL, rule, on_seeked, NULL)) < 0) return r;
+    r = sd_bus_add_match(g_bus, NULL, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+                         "member='NameOwnerChanged',arg0namespace='" MPRIS "'", on_owner_changed, NULL);
+    if (r < 0) return r;
+
+    char **names = NULL;
+    if ((r = sd_bus_list_names(g_bus, &names, NULL)) < 0) return r;
+    for (char **n = names; n && *n; n++) {
+        sd_bus_creds *creds = NULL;
+        const char *owner = NULL;
+        if (is_player_name(*n) && sd_bus_get_name_creds(g_bus, *n, SD_BUS_CREDS_UNIQUE_NAME, &creds) >= 0
+            && sd_bus_creds_get_unique_name(creds, &owner) >= 0)
+            add_player(*n, owner);
+        sd_bus_creds_unref(creds);
+        free(*n);
+    }
+    free(names);
+    return 0;
+}
+
+static void sooner(uint64_t *t, uint64_t candidate) {
+    if (candidate < *t) *t = candidate;
 }
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <ws-url> [players_csv] [profanity]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <ws-url> [players]\n", argv[0]);
         return 1;
     }
-
+    if (argc > 2) g_prefer = argv[2];
     signal(SIGINT, handle_sig);
     signal(SIGTERM, handle_sig);
     signal(SIGPIPE, SIG_IGN);
@@ -581,217 +1035,74 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Invalid ws:// URL: %s\n", argv[1]);
         return 1;
     }
+    g_sock = connect_tcp(host, port, 3000);
+    if (g_sock < 0 || !ws_handshake(g_sock, host, port, path)) return 1;
+    /* The path of the URL is the key that proves we were started by the widget. */
+    Buf hello = {0};
+    buf_fmt(&hello, "{\"type\":\"pid\",\"pid\":%d", (int)getpid());
+    buf_field(&hello, "key", path + (*path == '/'));
+    buf_fmt(&hello, "}");
+    if (!ws_send_text(g_sock, hello.s, hello.len)) return 1;
+    free(hello.s);
 
-    const char *players_csv = argc > 2 ? argv[2] : "";
-    const char *profanity = argc > 3 ? argv[3] : "none";
-
-    char bin_path[PATH_MAX];
-    if (!resolve_waybar_lyric(bin_path, sizeof(bin_path))) {
-        fprintf(stderr, "waybar-lyric binary not found\n");
+    int r = setup_bus();
+    if (r < 0) {
+        fprintf(stderr, "D-Bus: %s\n", strerror(-r));
         return 1;
     }
-
-    int sock = connect_tcp(host, port, 3000);
-    if (sock < 0 || !ws_handshake(sock, host, port, path)) {
-        if (sock >= 0) close(sock);
-        return 1;
-    }
-
-    char pid_msg[64];
-    int pn = snprintf(pid_msg, sizeof(pid_msg), "{\"type\":\"pid\",\"pid\":%d}", (int)getpid());
-    if (!ws_send_text(sock, pid_msg, (size_t)pn)) {
-        close(sock);
-        return 1;
-    }
-
-    DedupState dedup = {0};
-    char retry_track[256] = {0};
-    int retry_attempts = 0;
-    uint64_t next_retry_ms = 0;
-    uint64_t getting_since_ms = 0;
-    bool offline_notified = false;
-    uint64_t next_online_check_ms = 0;
-
-    size_t line_cap = 131072;
-    char *line_buf = malloc(line_cap);
-    if (!line_buf) {
-        close(sock);
-        return 1;
-    }
+    /* Give the first replies a moment, so the widget does not start with "nothing playing". */
+    uint64_t quiet_until = monotonic_ms() + 250;
 
     while (!g_stop) {
-        dedup.has_last_lines = false;
-        getting_since_ms = 0;
-        size_t line_len = 0;
-        bool trigger_restart = false;
+        while ((r = sd_bus_process(g_bus, NULL)) > 0) {}
+        if (r < 0) break;
 
-        int pipe_fd = -1;
-        pid_t child = spawn_waybar_lyric(bin_path, players_csv, profanity, &pipe_fd);
-        if (child <= 0) {
-            sleep(2);
-            continue;
-        }
-
-        while (!g_stop && !trigger_restart) {
-            struct pollfd pfds[2] = {
-                { .fd = sock, .events = POLLIN },
-                { .fd = pipe_fd, .events = POLLIN },
-            };
-            int pr = poll(pfds, 2, 1000);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                g_stop = 1;
-                break;
+        uint64_t now = monotonic_ms(), wake = now + 5000;
+        choose_player(now);
+        command_progress(now);
+        for (Player *p = g_players; p; p = p->next) {
+            /* Signals tell us about changes; the slow refresh is for players that forget to. */
+            if (!p->props_call) {
+                if (p == g_current && p->props_due_ms > now + 2000) p->props_due_ms = now + 2000;
+                if (now >= p->props_due_ms) request_props(p);
+                sooner(&wake, p->props_due_ms);
             }
-
-            if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                g_stop = 1;
-                break;
-            }
-            if (pfds[0].revents & POLLIN) {
-                int r = ws_handle_incoming(sock);
-                if (r < 0) {
-                    g_stop = 1;
-                    break;
+            if (p == g_current && p->status == PLAYING && now < p->burst_until_ms) {
+                if (now >= p->pos_due_ms) {
+                    request_position(p);
+                    p->pos_due_ms = now + 40;
                 }
-                if (r > 0) {
-                    trigger_restart = true;
-                    break;
-                }
-            }
-
-            if (pfds[1].revents & POLLIN) {
-                for (;;) {
-                    if (line_len + 8192 >= line_cap) {
-                        if (line_cap >= 4 * 1024 * 1024) {
-                            line_len = 0;
-                            break;
-                        }
-                        line_cap *= 2;
-                        char *nb = realloc(line_buf, line_cap);
-                        if (!nb) {
-                            g_stop = 1;
-                            break;
-                        }
-                        line_buf = nb;
-                    }
-                    ssize_t r = read(pipe_fd, line_buf + line_len, line_cap - line_len - 1);
-                    if (r < 0) {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                        if (errno == EINTR) continue;
-                        trigger_restart = true;
-                        break;
-                    }
-                    if (r == 0) {
-                        trigger_restart = true;
-                        break;
-                    }
-                    line_len += (size_t)r;
-                    line_buf[line_len] = '\0';
-
-                    size_t start = 0;
-                    for (size_t i = 0; i < line_len; i++) {
-                        if (line_buf[i] == '\n') {
-                            size_t slen = i - start;
-                            while (slen > 0 && (line_buf[start + slen - 1] == '\r' || line_buf[start + slen - 1] == ' ')) {
-                                slen--;
-                            }
-                            if (slen > 0 && line_buf[start] == '{') {
-                                line_buf[start + slen] = '\0';
-                                char track_id[256], alt[32];
-                                extract_top_string(line_buf + start, "id", track_id, sizeof(track_id));
-                                extract_top_string(line_buf + start, "alt", alt, sizeof(alt));
-
-                                if (strcmp(track_id, retry_track) != 0) {
-                                    snprintf(retry_track, sizeof(retry_track), "%s", track_id);
-                                    retry_attempts = 0;
-                                    next_retry_ms = 0;
-                                }
-
-                                uint64_t now = monotonic_ms();
-                                if (strcmp(alt, "getting") == 0) {
-                                    if (getting_since_ms == 0) getting_since_ms = now;
-                                } else {
-                                    getting_since_ms = 0;
-                                }
-
-                                if (strcmp(alt, "lyric") == 0 && offline_notified) {
-                                    offline_notified = false;
-                                    const char *net_ok = "{\"type\":\"net\",\"offline\":false}";
-                                    ws_send_text(sock, net_ok, strlen(net_ok));
-                                }
-
-                                if (alt[0] == '\0') dedup.has_last_lines = false;
-
-                                size_t out_len = 0;
-                                char *out = transform_tick(line_buf + start, slen, &dedup, track_id, &out_len);
-                                if (out) {
-                                    if (!ws_send_text(sock, out, out_len)) g_stop = 1;
-                                    free(out);
-                                }
-
-                                if (track_id[0] && strcmp(alt, "no_lyric") == 0 && !g_stop) {
-                                    if (next_retry_ms == 0) {
-                                        if (!check_online()) {
-                                            /* Offline: keep forwarding ticks (position/status) so the
-                                             * widget can keep saved lyrics in sync; re-check the
-                                             * network periodically and restart once it is back. */
-                                            if (!offline_notified) {
-                                                offline_notified = true;
-                                                const char *net_off = "{\"type\":\"net\",\"offline\":true}";
-                                                if (!ws_send_text(sock, net_off, strlen(net_off))) g_stop = 1;
-                                            }
-                                            next_retry_ms = now + 4000ULL;
-                                            next_online_check_ms = now + 4000ULL;
-                                        } else if (retry_attempts < 2) {
-                                            next_retry_ms = now + (retry_attempts == 0 ? 15000ULL : 45000ULL);
-                                        }
-                                    } else if (now >= next_retry_ms && !offline_notified) {
-                                        retry_attempts++;
-                                        next_retry_ms = 0;
-                                        trigger_restart = true;
-                                    }
-                                }
-                            }
-                            start = i + 1;
-                            if (g_stop || trigger_restart) break;
-                        }
-                    }
-                    if (start > 0 && start < line_len) {
-                        memmove(line_buf, line_buf + start, line_len - start);
-                        line_len -= start;
-                    } else if (start >= line_len) {
-                        line_len = 0;
-                    }
-                    if (g_stop || trigger_restart) break;
-                }
-            } else if (pfds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                trigger_restart = true;
-            }
-
-            if (!g_stop && !trigger_restart && offline_notified && monotonic_ms() >= next_online_check_ms) {
-                next_online_check_ms = monotonic_ms() + 4000ULL;
-                if (check_online()) {
-                    offline_notified = false;
-                    next_retry_ms = 0;
-                    const char *net_ok = "{\"type\":\"net\",\"offline\":false}";
-                    ws_send_text(sock, net_ok, strlen(net_ok));
-                    trigger_restart = true;
-                }
-            }
-
-            if (!g_stop && !trigger_restart && getting_since_ms > 0) {
-                if (monotonic_ms() - getting_since_ms > 25000ULL) {
-                    trigger_restart = true;
-                }
+                sooner(&wake, p->pos_due_ms);
             }
         }
+        if (g_dirty && (g_current || (now >= quiet_until && !g_gone_ms))) {
+            g_dirty = false;
+            send_tick(now);
+        } else if (g_dirty && now < quiet_until) {
+            sooner(&wake, quiet_until);
+        }
+        if (g_gone_ms) sooner(&wake, g_gone_ms + 1500);
+        if (g_cmd.player) sooner(&wake, g_cmd.check_ms);
+        sd_bus_flush(g_bus);
 
-        kill_child(&child, &pipe_fd);
-        if (!g_stop && !trigger_restart) sleep(2);
+        uint64_t bus_us = 0;
+        if (sd_bus_get_timeout(g_bus, &bus_us) >= 0 && bus_us != UINT64_MAX) sooner(&wake, bus_us / 1000 + 1);
+        struct pollfd fds[2] = {
+            { .fd = g_sock, .events = POLLIN },
+            { .fd = sd_bus_get_fd(g_bus), .events = (short)sd_bus_get_events(g_bus) },
+        };
+        now = monotonic_ms();
+        if (poll(fds, 2, wake > now ? (int)(wake - now) : 0) < 0 && errno != EINTR) break;
+        if (fds[0].revents) {
+            char *msg = ws_read(g_sock);
+            if (!msg) break; /* the widget is gone */
+            handle_command(msg);
+            free(msg);
+        }
     }
-
-    free(line_buf);
-    close(sock);
-    return 0;
+    g_cmd.player = NULL;
+    close(g_sock);
+    while (g_players) remove_player(g_players->name);
+    sd_bus_flush_close_unref(g_bus);
+    return g_stop ? 0 : 1;
 }

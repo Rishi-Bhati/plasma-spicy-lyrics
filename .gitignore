@@ -4,4 +4,3 @@ __pycache__/
 *.jsc
 .DS_Store
 package/contents/ui/tools/lyricBridge
-package/contents/ui/tools/waybar-lyric

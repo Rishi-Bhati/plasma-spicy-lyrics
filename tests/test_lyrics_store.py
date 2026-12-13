@@ -3,15 +3,14 @@
 
 Run:  python3 -m unittest discover -s tests -v
 """
-import gzip
 import json
 import os
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from contextlib import contextmanager
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1] / "package" / "contents" / "ui" / "tools"
@@ -41,99 +40,6 @@ def full_lyrics(n=30, dur_ms=150000, words=True):
         else:
             lines.append({"time": t * NS, "line": f"line number {i}"})
     return lines
-
-
-@contextmanager
-def patch_env(**changes):
-    """Temporarily set environment variables; None removes one."""
-    old = {k: os.environ.get(k) for k in changes}
-
-    def apply(values):
-        for k, v in values.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
-    apply(changes)
-    try:
-        yield
-    finally:
-        apply(old)
-
-
-@contextmanager
-def patch_module_dir(path: Path):
-    """Pretend lyricsStore.py lives in `path`, so the waybar-lyric bundled "next to it" is looked
-    up in a temp dir and nothing is ever created in the real tools directory."""
-    real = store.__file__
-    store.__file__ = str(path / "lyricsStore.py")
-    try:
-        yield
-    finally:
-        store.__file__ = real
-
-
-def make_exe(path: Path) -> Path:
-    """Create a stand-in executable file at path."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    path.chmod(0o755)
-    return path
-
-
-def write_waybar_cache(cache: Path, wid: str) -> dict:
-    """Write one track the way waybar-lyric caches it (<id>.9.json.gz) into cache."""
-    meta = {"player": "org.mpris.MediaPlayer2.vlc", "id": wid, "artist": "Local Artist", "artists": ["Local Artist"],
-            "title": "Local Song", "album": "LP", "url": "file:///music/song.flac", "length": 150000 * NS}
-    cache.mkdir(parents=True, exist_ok=True)
-    with gzip.open(cache / f"{wid}.9.json.gz", "wt", encoding="utf-8") as f:
-        json.dump({"metadata": meta, "lyrics": full_lyrics()}, f)
-    return meta
-
-
-class WaybarBinAndCacheTests(unittest.TestCase):
-    def test_xdg_cache_home_honored(self):
-        with tempfile.TemporaryDirectory() as td:
-            with patch_env(XDG_CACHE_HOME=td):
-                self.assertEqual(store._waybar_cache_dir(), Path(td) / "waybar-lyric")
-
-    def test_cache_dir_defaults_to_home_cache(self):
-        with tempfile.TemporaryDirectory() as td:
-            with patch_env(XDG_CACHE_HOME=None, HOME=td):
-                self.assertEqual(store._waybar_cache_dir(), Path(td) / ".cache" / "waybar-lyric")
-
-    def test_bundled_bin_is_last_resort(self):
-        with tempfile.TemporaryDirectory() as td:
-            tools_dir = Path(td) / "tools"
-            bundled = make_exe(tools_dir / "waybar-lyric")
-            with patch_module_dir(tools_dir), patch_env(PATH="/nonexistent", HOME=td):
-                self.assertEqual(store._waybar_lyric_bin(), str(bundled))
-
-    def test_system_bin_wins_over_bundled(self):
-        with tempfile.TemporaryDirectory() as td:
-            tools_dir = Path(td) / "tools"
-            make_exe(tools_dir / "waybar-lyric")
-            system_dir = Path(td) / "bin"
-            system_bin = make_exe(system_dir / "waybar-lyric")
-            with patch_module_dir(tools_dir), patch_env(PATH=str(system_dir), HOME=td):
-                self.assertEqual(store._waybar_lyric_bin(), str(system_bin))
-
-    def test_no_bin_found(self):
-        with tempfile.TemporaryDirectory() as td:
-            with patch_module_dir(Path(td) / "tools"), patch_env(PATH="/nonexistent", HOME=td):
-                self.assertEqual(store._waybar_lyric_bin(), "")
-
-    def test_read_waybar_cache_via_xdg(self):
-        with tempfile.TemporaryDirectory() as td:
-            wid = "org.mpris.MediaPlayer2.vlc-Local Song"
-            write_waybar_cache(Path(td) / "xdg" / "waybar-lyric", wid)
-            empty_home = Path(td) / "home"
-            empty_home.mkdir()
-            with patch_env(XDG_CACHE_HOME=str(Path(td) / "xdg"), HOME=str(empty_home), PATH="/nonexistent"):
-                meta, lines = store.read_waybar_cache(wid, wait_s=0.5)
-            self.assertEqual(meta.get("title"), "Local Song")
-            self.assertTrue(lines)
 
 
 class CleanTitleTests(unittest.TestCase):
@@ -203,7 +109,7 @@ class StoreTests(unittest.TestCase):
         hit = store.lookup(self.dir, "whatever", "nobody", [], "1lbgzcPf6wgB4Z5Iz2qE8x", 149706)
         self.assertIsNotNone(hit)
         self.assertEqual(hit["lines"], lines)
-        # MPRIS (waybar-lyric metadata from e.g. VLC/Brave): artist + cleaned title, no id
+        # MPRIS (e.g. VLC/Brave): artist + cleaned title, no id
         hit = store.lookup(self.dir, "City of Stars", "Ryan Gosling", ["Ryan Gosling"], "", 149000)
         self.assertIsNotNone(hit)
         hit = store.lookup(self.dir, 'City Of Stars - From "La La Land" Soundtrack', "Emma Stone",
@@ -234,7 +140,7 @@ class StoreTests(unittest.TestCase):
         good = full_lyrics(30, words=True)
         partial = full_lyrics(30, words=False)[:8]  # 7 lines that stop early
         store.save(self.dir, good, title="Song", artist="Artist", duration_ms=150000)
-        res = store.save(self.dir, partial, title="Song", artist="Artist", duration_ms=150000, source="waybar-lyric")
+        res = store.save(self.dir, partial, title="Song", artist="Artist", duration_ms=150000, source="lrclib")
         self.assertFalse(res["saved"])
         self.assertEqual(store.lookup(self.dir, "Song", "Artist")["lines"], good)
         # Retry Sync forces the overwrite
@@ -266,30 +172,35 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(store.is_complete(partial, 149706))
         self.assertTrue(store.is_complete(full_lyrics(), 149706))
 
-    def test_cli_waybar_save_and_lookup(self):
-        cache = Path(self.tmp.name) / "wl-cache"
-        cache.mkdir()
-        wid = "Vlc-abcdef-Local-Song"
-        meta = {"player": "org.mpris.MediaPlayer2.vlc", "id": wid, "artist": "Local Artist", "artists": ["Local Artist"],
-                "title": "Local Song", "album": "LP", "url": "file:///music/song.flac", "length": 150000 * NS}
-        with gzip.open(cache / f"{wid}.9.json.gz", "wt", encoding="utf-8") as f:
-            json.dump({"metadata": meta, "lyrics": full_lyrics()}, f)
-        env = dict(os.environ, HOME=self.tmp.name)
-        (Path(self.tmp.name) / ".cache").mkdir()
-        os.symlink(cache, Path(self.tmp.name) / ".cache" / "waybar-lyric")
+    def test_cli_lookup_and_stats(self):
+        store.save(self.dir, full_lyrics(), title="Local Song", artist="Local Artist", duration_ms=150000)
         script = str(TOOLS / "lyricsStore.py")
-        out = subprocess.run([sys.executable, script, "save-waybar", "--dir", self.dir, "--id", wid],
-                             capture_output=True, text=True, env=env, timeout=20)
-        res = json.loads(out.stdout)
-        self.assertTrue(res.get("saved"), out.stdout + out.stderr)
         out = subprocess.run([sys.executable, script, "lookup", "--dir", self.dir, "--title", "Local Song",
                               "--artist", "Local Artist", "--artists", '["Local Artist"]', "--duration-ms", "150000"],
-                             capture_output=True, text=True, env=env, timeout=20)
+                             capture_output=True, text=True, timeout=20)
         res = json.loads(out.stdout)
         self.assertTrue(res["found"])
         self.assertEqual(len(res["lines"]), 31)
         out = subprocess.run([sys.executable, script, "stats", "--dir", self.dir], capture_output=True, text=True, timeout=20)
         self.assertEqual(json.loads(out.stdout)["count"], 1)
+
+    def test_versions_of_a_song_are_kept_apart(self):
+        for title, n in (("Song", 30), ("Song (Acoustic Version)", 20), ("Song (Taylor's Version)", 25), ("Song - Live", 15)):
+            store.save(self.dir, full_lyrics(n), title=title, artist="Artist", duration_ms=150000)
+        for title, n in (("Song", 30), ("Song (Acoustic Version)", 20), ("Song (Taylor's Version)", 25), ("Song - Live", 15)):
+            self.assertEqual(len(store.lookup(self.dir, title, "Artist")["lines"]), n + 1, title)
+
+    def test_edited_file_wins_and_is_never_lost(self):
+        store.save(self.dir, full_lyrics(), title="Song", artist="Artist", duration_ms=150000)
+        lrc = Path(self.dir, "Artist - Song.lrc")
+        lrc.write_text("[00:01.00]my own words\n", encoding="utf-8")
+        os.utime(lrc, (time.time() + 60, time.time() + 60))
+        hit = store.lookup(self.dir, "Song", "Artist")
+        self.assertEqual((hit["source"], hit["lines"][-1]["line"]), ("lrc-file", "my own words"))
+        store.save(self.dir, full_lyrics(), title="Song", artist="Artist", duration_ms=150000, force=True)
+        self.assertIn("my own words", Path(self.dir, "Artist - Song.lrc.bak").read_text(encoding="utf-8"))
+        store.save(self.dir, full_lyrics(20), title="Song", artist="Artist", duration_ms=150000, force=True)
+        self.assertIn("my own words", Path(self.dir, "Artist - Song.lrc.bak").read_text(encoding="utf-8"))
 
 
 class OffsetTests(unittest.TestCase):

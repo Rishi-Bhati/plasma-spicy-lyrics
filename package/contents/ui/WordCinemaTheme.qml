@@ -230,6 +230,7 @@ Item {
             id: fallback
             visible: !label.bitmap
             text: label.bitmap ? "" : label.text
+            textFormat: Text.PlainText
             color: label.color
             y: Word.ascent(label.font) - baselineOffset
             font.pixelSize: label.font === "title" ? 31 : label.font === "body" ? 23 : 11

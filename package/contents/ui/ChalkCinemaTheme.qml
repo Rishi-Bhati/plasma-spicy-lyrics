@@ -235,6 +235,7 @@ Item {
             id: plain
             visible: mark.d.text !== ""
             text: mark.d.text
+            textFormat: Text.PlainText
             color: mark.d.color
             font.pixelSize: Math.max(1, Math.round(mark.d.px || 1))
             font.weight: Font.Medium

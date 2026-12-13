@@ -25,6 +25,11 @@ Item {
         closeRequested();
     }
 
+    // Seconds of music so far. Turns the backdrop along with the lyric clock, so that it does not
+    // keep the screen redrawing on its own.
+    property real turned: 0
+    property double turnedAt: 0
+
     function scrollToActive() {
         if (!autoFollow || backend.lines.length === 0) {
             return;
@@ -39,6 +44,13 @@ Item {
 
     Connections {
         target: root.backend
+        function onDisplayPosNsChanged() {
+            const now = Date.now();
+            if (root.backend.clockRunning) {
+                root.turned += Math.max(0, Math.min(300, now - root.turnedAt)) / 1000;
+            }
+            root.turnedAt = now;
+        }
         function onActiveLineIndexChanged() {
             root.scrollToActive();
         }
@@ -64,71 +76,72 @@ Item {
         anchors.fill: parent
         clip: true
 
+        // The cover, blurred once at thumbnail size. What turns on screen is a plain picture.
         Image {
             id: artSource
-            anchors.fill: parent
+            width: 256
+            height: 256
             source: root.backend.coverUrl
+            sourceSize: Qt.size(256, 256)
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
             visible: false
         }
 
-        Item {
-            id: orbA
-            width: Math.max(parent.width, parent.height) * 1.15
+        component Orb: Item {
+            id: orb
+            property real span: 1.15 // relative to the longer side of the screen
+            property alias saturation: blurred.saturation
+            property alias brightness: blurred.brightness
+            property real secondsPerTurn: 46 // negative = the other way round
+            width: Math.max(root.width, root.height) * span * thumb.width / artSource.width
             height: width
             anchors.centerIn: parent
-            anchors.horizontalCenterOffset: -parent.width * 0.16
-            anchors.verticalCenterOffset: -parent.height * 0.10
+            visible: root.backend.coverUrl !== ""
+            rotation: root.turned / secondsPerTurn * 360
 
-            NumberAnimation on rotation {
-                from: 0
-                to: 360
-                duration: 46000
-                loops: Animation.Infinite
-                running: root.visible && root.backend.isPlaying && root.backend.coverUrl !== ""
+            Item {
+                id: thumb
+                // Room for the blur to fade out, so that the turning picture has no edges
+                width: artSource.width + 2 * blurred.blurMax
+                height: width
+                visible: false
+                layer.enabled: true
+                layer.smooth: true
+                MultiEffect {
+                    id: blurred
+                    anchors.centerIn: parent
+                    width: artSource.width
+                    height: artSource.height
+                    source: artSource
+                    blurEnabled: true
+                    blur: 1.0
+                    blurMax: 32
+                }
             }
-
-            MultiEffect {
+            ShaderEffectSource {
                 anchors.fill: parent
-                source: artSource
-                visible: root.backend.coverUrl !== ""
-                blurEnabled: true
-                blur: 1.0
-                blurMax: 64
-                saturation: 1.15
-                brightness: -0.28
-                opacity: 0.44
+                sourceItem: thumb
+                smooth: true
             }
         }
 
-        Item {
-            id: orbB
-            width: Math.max(parent.width, parent.height) * 1.05
-            height: width
-            anchors.centerIn: parent
+        Orb {
+            anchors.horizontalCenterOffset: -parent.width * 0.16
+            anchors.verticalCenterOffset: -parent.height * 0.10
+            saturation: 1.15
+            brightness: -0.28
+            opacity: 0.44
+        }
+
+        Orb {
+            span: 1.05
             anchors.horizontalCenterOffset: parent.width * 0.18
             anchors.verticalCenterOffset: parent.height * 0.14
-
-            NumberAnimation on rotation {
-                from: 360
-                to: 0
-                duration: 58000
-                loops: Animation.Infinite
-                running: root.visible && root.backend.isPlaying && root.backend.coverUrl !== ""
-            }
-
-            MultiEffect {
-                anchors.fill: parent
-                source: artSource
-                visible: root.backend.coverUrl !== ""
-                blurEnabled: true
-                blur: 1.0
-                blurMax: 64
-                saturation: 1.05
-                brightness: -0.34
-                opacity: 0.30
-            }
+            secondsPerTurn: -58
+            saturation: 1.05
+            brightness: -0.34
+            opacity: 0.30
         }
 
         // Deep cinema vignette keeping white lyrics ultra-legible
@@ -233,6 +246,7 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: root.backend.title !== "" ? root.backend.title : i18n("No active music")
+                        textFormat: Text.PlainText
                         color: "#ffffff"
                         font.family: "Noto Sans"
                         font.pixelSize: Math.max(20, Math.min(28, Math.round(root.height * 0.028)))
@@ -246,6 +260,7 @@ Item {
                         Layout.fillWidth: true
                         visible: root.backend.artistsDisplay !== ""
                         text: root.backend.artistsDisplay
+                        textFormat: Text.PlainText
                         color: Qt.rgba(1, 1, 1, 0.72)
                         font.family: "Noto Sans"
                         font.pixelSize: Math.max(14, Math.min(18, Math.round(root.height * 0.018)))
@@ -479,8 +494,13 @@ Item {
             Item {
                 id: cinemaLyricsViewport
                 anchors.fill: parent
-                visible: false
+                visible: root.backend.lines.length > 0
+                // Hiding this and showing a copy would also take the mouse away from the list
                 layer.enabled: true
+                layer.effect: MultiEffect {
+                    maskEnabled: true
+                    maskSource: cinemaFadeMask
+                }
 
                 ListView {
                     id: cinemaLyricsList
@@ -559,7 +579,7 @@ Item {
                             litColor: "#ffffff"
                             accentColor: "#ffffff"
                             enableGlow: true
-                            splitLetters: cinemaLineDelegate.dist <= 2
+                            prepared: cinemaLineDelegate.dist <= 1
                             glowLevel: cinemaLineDelegate.isActive ? 1.0 : 0.0
                             Behavior on glowLevel { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
                             glowStrength: 0.95
@@ -582,13 +602,6 @@ Item {
                 }
             }
 
-            MultiEffect {
-                anchors.fill: cinemaLyricsViewport
-                source: cinemaLyricsViewport
-                maskEnabled: true
-                maskSource: cinemaFadeMask
-            }
-
             // Instrumental interlude breathing dots
             Row {
                 visible: root.inInterlude && root.backend.hasTrack && root.backend.lines.length > 0
@@ -604,13 +617,7 @@ Item {
                         height: 8
                         radius: 4
                         color: "#ffffff"
-                        SequentialAnimation on opacity {
-                            running: root.visible && root.inInterlude && root.backend.isPlaying
-                            loops: Animation.Infinite
-                            PauseAnimation { duration: index * 180 }
-                            NumberAnimation { from: 0.25; to: 1.0; duration: 540; easing.type: Easing.InOutSine }
-                            NumberAnimation { from: 1.0; to: 0.25; duration: 540; easing.type: Easing.InOutSine }
-                        }
+                        opacity: 0.625 - 0.375 * Math.cos((root.turned - index * 0.18) * 2 * Math.PI / 1.08)
                     }
                 }
             }

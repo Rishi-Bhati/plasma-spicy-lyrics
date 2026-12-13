@@ -15,7 +15,9 @@ Rectangle {
     signal closeRequested()
     signal interacted()
 
-    readonly property double posNs: backend.displayPosNs
+    // Closed most of the time, and then it must not cost anything
+    readonly property double posNs: visible ? backend.displayPosNs : 0
+    readonly property double posSecond: Math.floor(posNs / 1000000000)
     readonly property int activeIdx: backend.activeLineIndex
     readonly property int pad: compact ? 8 : 12
     property bool tapFlash: false
@@ -170,39 +172,48 @@ Rectangle {
             readonly property real center: width / 2
             readonly property real barY: height - (root.compact ? 14 : 18)
 
-            // Second ticks
-            Repeater {
-                model: Math.ceil(timeline.windowNs / 1000000000) + 2
-                delegate: Rectangle {
-                    required property int index
-                    readonly property double secNs: (Math.floor((root.posNs - timeline.windowNs / 2) / 1000000000) + index) * 1000000000
-                    x: timeline.center + (secNs - root.posNs) / timeline.nsPerPx
-                    y: timeline.height - 4
-                    width: 1
-                    height: 4
-                    color: Qt.rgba(1, 1, 1, 0.16)
+            // Everything keeps its place on this strip; only the strip moves.
+            Item {
+                id: strip
+                x: timeline.center - root.posNs / timeline.nsPerPx
+                height: parent.height
+
+                // Second ticks
+                Repeater {
+                    model: Math.ceil(timeline.windowNs / 1000000000) + 2
+                    delegate: Rectangle {
+                        required property int index
+                        x: (root.posSecond - Math.ceil(timeline.windowNs / 2000000000) + index) * 1000000000 / timeline.nsPerPx
+                        y: timeline.height - 4
+                        width: 1
+                        height: 4
+                        color: Qt.rgba(1, 1, 1, 0.16)
+                    }
+                }
+
+                // Lyric lines (start marker + label) and their words (bars)
+                Repeater {
+                    model: root.visible ? backend.lines : []
+                    delegate: lineMarkDelegate
                 }
             }
 
-            // Lyric lines (start marker + label) and their words (bars)
-            Repeater {
-                model: backend.lines
-                delegate: Item {
+            Component {
+                id: lineMarkDelegate
+                Item {
                     id: lineMark
                     required property var modelData
                     required property int index
 
-                    readonly property real px: timeline.center + (modelData.timeNs - root.posNs) / timeline.nsPerPx
-                    readonly property real endPx: timeline.center + (modelData.endNs - root.posNs) / timeline.nsPerPx
-                    readonly property real nextPx: timeline.center + (modelData.nextTimeNs - root.posNs) / timeline.nsPerPx
-                    readonly property bool near: endPx > -40 && px < timeline.width + 40
+                    readonly property bool near: modelData.endNs > root.posSecond * 1000000000 - timeline.windowNs
+                        && modelData.timeNs < (root.posSecond + 1) * 1000000000 + timeline.windowNs
                     readonly property bool isActive: index === root.activeIdx
                     readonly property bool isPast: index < root.activeIdx
 
                     visible: near && modelData.text !== ""
-                    x: px
+                    x: modelData.timeNs / timeline.nsPerPx
                     height: timeline.height
-                    width: Math.max(2, endPx - px)
+                    width: Math.max(2, (modelData.endNs - modelData.timeNs) / timeline.nsPerPx)
 
                     Rectangle {
                         x: -1
@@ -214,11 +225,12 @@ Rectangle {
                     Text {
                         x: 6
                         y: 6
-                        width: Math.max(0, Math.min(lineMark.nextPx - lineMark.px - 12, root.compact ? 170 : 260))
+                        width: Math.max(0, Math.min((lineMark.modelData.nextTimeNs - lineMark.modelData.timeNs) / timeline.nsPerPx - 12, root.compact ? 170 : 260))
                         elide: Text.ElideRight
                         maximumLineCount: root.compact ? 1 : 2
                         wrapMode: Text.WordWrap
                         text: lineMark.modelData.text
+                        textFormat: Text.PlainText
                         color: lineMark.isActive ? "#ffffff" : Qt.rgba(1, 1, 1, lineMark.isPast ? 0.3 : 0.65)
                         font.family: "Noto Sans"
                         font.pixelSize: root.compact ? 10 : 12

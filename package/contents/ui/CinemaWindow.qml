@@ -24,6 +24,7 @@ Window {
     readonly property var activeTheme: themes.find(t => t.value === cinemaTheme) || themes[0]
 
     property bool controlsActive: true
+    readonly property string screenName: keyRoot.Screen.name
 
     // Lyric timing panel. "Pinned" when opened on purpose (Sync chip / O key); a mouse-wheel or
     // arrow-key nudge only "peeks" it, and it hides again a few seconds after the last nudge.
@@ -516,7 +517,7 @@ Window {
                 }
 
                 ToolTip.visible: topRetryMouse.containsMouse
-                ToolTip.text: i18n("Retry lyric sync")
+                ToolTip.text: win.backend.lines.length > 0 ? i18n("Wrong lyrics? Try another source") : i18n("Retry lyric sync")
                 ToolTip.delay: 300
             }
 
