@@ -251,7 +251,8 @@ KCM.SimpleKCM {
             model: [
                 { text: i18n("Classic (album art + full lyrics)"), value: "classic" },
                 { text: i18n("Brat — minimal (current word only)"), value: "minimal" },
-                { text: i18n("Chalk — hand-drawn (words act out the song)"), value: "chalk" }
+                { text: i18n("Chalk — hand-drawn (words act out the song)"), value: "chalk" },
+                { text: i18n("Word — typed on an old CRT (typos and grammar check)"), value: "word" }
             ]
             textRole: "text"
             valueRole: "value"
@@ -263,7 +264,7 @@ KCM.SimpleKCM {
         }
 
         Label {
-            text: i18n("Themes only change the full-screen window. Brat shows just the current word, centered on lime green in lowercase Calibri with no punctuation, with Previous/Next below it (shown while you move the mouse). Chalk hand-letters the words in pastel chalk on black, in 1-3 colors matched to the album cover, and bends each one into an expression on its beat. You can also switch themes from the full-screen window itself (top-right, when you move the mouse).")
+            text: i18n("Themes only change the full-screen window. Brat shows just the current word, centered on lime green in lowercase Calibri with no punctuation, with Previous/Next below it (shown while you move the mouse). Chalk hand-letters the words in pastel chalk on black, in 1-3 colors matched to the album cover, and bends each one into an expression on its beat. Word types the song into a 2003 word processor on a bulging CRT monitor, misspelling and correcting long held words, with red and green underlines for spelling and grammar. You can also switch themes from the full-screen window itself (top-right, when you move the mouse).")
             font: Kirigami.Theme.smallFont
             opacity: 0.7
         }

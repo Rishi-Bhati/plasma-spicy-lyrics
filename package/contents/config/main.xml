@@ -22,7 +22,7 @@
       <default>center</default>
     </entry>
     <entry name="cinemaTheme" type="String">
-      <label>Full-screen (Cinema) theme (classic, minimal or chalk)</label>
+      <label>Full-screen (Cinema) theme (classic, minimal, chalk or word)</label>
       <default>classic</default>
     </entry>
     <entry name="lyricOffsetMs" type="Int">

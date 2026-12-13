@@ -6,7 +6,7 @@ import org.kde.kirigami as Kirigami
 // Full-screen ("Cinema") shell. Owns the window, keyboard controls, the
 // idle-controls fade and the top-right controls (theme picker, retry, exit —
 // shared by every theme); the actual look is delegated to a theme component
-// (ClassicCinemaTheme, MinimalCinemaTheme, ChalkCinemaTheme), selected via the
+// (ClassicCinemaTheme, MinimalCinemaTheme, ChalkCinemaTheme, WordCinemaTheme), selected via the
 // "cinemaTheme" setting. Themes only affect this window.
 Window {
     id: win
@@ -18,7 +18,8 @@ Window {
     readonly property var themes: [
         { label: i18n("Classic"), sublabel: i18n("Album art + full lyrics"), value: "classic", component: classicThemeComponent },
         { label: i18n("Brat"), sublabel: i18n("Minimal — current word only"), value: "minimal", component: minimalThemeComponent },
-        { label: i18n("Chalk"), sublabel: i18n("Hand-drawn words that act"), value: "chalk", component: chalkThemeComponent }
+        { label: i18n("Chalk"), sublabel: i18n("Hand-drawn words that act"), value: "chalk", component: chalkThemeComponent },
+        { label: i18n("Word"), sublabel: i18n("Typed on an old CRT, with typos"), value: "word", component: wordThemeComponent }
     ]
     readonly property var activeTheme: themes.find(t => t.value === cinemaTheme) || themes[0]
 
@@ -592,6 +593,19 @@ Window {
             id: chalkThemeComponent
 
             ChalkCinemaTheme {
+                anchors.fill: parent
+                backend: win.backend
+                controlsActive: win.controlsActive
+                inInterlude: win.inInterlude
+                onCloseRequested: win.closeCinema()
+                onWakeRequested: win.wakeControls()
+            }
+        }
+
+        Component {
+            id: wordThemeComponent
+
+            WordCinemaTheme {
                 anchors.fill: parent
                 backend: win.backend
                 controlsActive: win.controlsActive
