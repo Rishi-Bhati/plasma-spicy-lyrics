@@ -1,35 +1,46 @@
 #!/usr/bin/env bash
+# Builds the native helper and installs (or upgrades) the widget for the current user.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PKG_DIR="$SCRIPT_DIR/package"
-SRC_FILE="$SCRIPT_DIR/src/lyric-bridge.c"
-OUT_BIN="$PKG_DIR/contents/ui/tools/lyricBridge"
+TOOLS_DIR="$PKG_DIR/contents/ui/tools"
 PLASMOID_ID="com.local.spicylyrics"
 
-if ! command -v kpackagetool6 >/dev/null 2>&1; then
-    echo "Error: kpackagetool6 not found (KDE Plasma 6 is required)." >&2
+die() {
+    echo "Error: $*" >&2
     exit 1
-fi
+}
 
-if ! command -v gcc >/dev/null 2>&1; then
-    echo "Error: gcc not found (needed to build the native C WebSocket bridge)." >&2
-    exit 1
-fi
+command -v kpackagetool6 >/dev/null || die "kpackagetool6 not found (KDE Plasma 6 is required)."
+command -v python3 >/dev/null || die "python3 not found (it fetches the lyrics)."
+command -v gcc >/dev/null || die "gcc not found (it builds the helper that talks to the music players)."
+command -v pkg-config >/dev/null || die "pkg-config not found (pkgconf / pkg-config package)."
 
-if ! command -v waybar-lyric >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/waybar-lyric" ]; then
-    echo "Warning: waybar-lyric not found in PATH or ~/.local/bin/waybar-lyric." >&2
-    echo "Install it from https://github.com/Nadim147c/waybar-lyric before using the widget." >&2
-fi
+# sd-bus comes with systemd, elogind or basu
+BUS_FLAGS=""
+for candidate in "libsystemd:" "libelogind:-DUSE_ELOGIND" "basu:-DUSE_BASU"; do
+    lib="${candidate%%:*}"
+    if pkg-config --exists "$lib"; then
+        BUS_FLAGS="${candidate#*:} $(pkg-config --cflags --libs "$lib")"
+        break
+    fi
+done
+[ -n "$BUS_FLAGS" ] || die "the sd-bus headers are missing (libsystemd-dev / systemd-devel / systemd-libs, or elogind / basu)."
 
-mkdir -p "$(dirname "$OUT_BIN")"
-gcc -O2 -Wall -Wextra -s "$SRC_FILE" -o "$OUT_BIN" -lcrypto
+# shellcheck disable=SC2086 # BUS_FLAGS is a list
+gcc -O2 -Wall -Wextra -s "$SCRIPT_DIR/src/lyric-bridge.c" -o "$TOOLS_DIR/lyricBridge" $BUS_FLAGS
+chmod +x "$TOOLS_DIR/lyricBridge"
+rm -f "$TOOLS_DIR/waybar-lyric" # bundled by older versions
+rm -rf "$TOOLS_DIR/__pycache__"
 
 if kpackagetool6 -t Plasma/Applet --list 2>/dev/null | grep -qx "$PLASMOID_ID"; then
     kpackagetool6 -t Plasma/Applet -u "$PKG_DIR"
 else
     kpackagetool6 -t Plasma/Applet -i "$PKG_DIR"
 fi
+chmod +x "${XDG_DATA_HOME:-$HOME/.local/share}/plasma/plasmoids/$PLASMOID_ID/contents/ui/tools/lyricBridge"
 
-chmod +x "$HOME/.local/share/plasma/plasmoids/$PLASMOID_ID/contents/ui/tools/lyricBridge"
 echo "Installed $PLASMOID_ID. Right-click your Plasma panel -> Add or Manage Widgets -> Spicy Lyrics."
+echo "Upgraded a widget that is already in the panel? Restart Plasma to load it:"
+echo "    systemctl --user restart plasma-plasmashell.service"

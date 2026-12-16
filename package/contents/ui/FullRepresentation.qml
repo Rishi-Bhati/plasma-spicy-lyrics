@@ -14,23 +14,16 @@ Item {
     property color dominantColor: "#141920"
 
     property bool autoFollow: true
+    property bool syncOpen: false
 
     Layout.preferredWidth: 340
     Layout.preferredHeight: 410
     Layout.minimumWidth: 280
     Layout.minimumHeight: 320
 
-    readonly property bool inInterlude: {
-        if (backend.alt === "music") {
-            return true;
-        }
-        if (backend.activeLineIndex >= 0 && backend.activeLineIndex < backend.lines.length) {
-            const line = backend.lines[backend.activeLineIndex];
-            const gapToNext = line.nextTimeNs - line.endNs;
-            return gapToNext > 3500000000 && backend.displayPosNs > (line.endNs + 900000000);
-        }
-        return false;
-    }
+    // A closed popup stays loaded. Nothing in here follows the clock while it is.
+    readonly property bool live: Window.window !== null && Window.window.visible
+    readonly property double audioPosNs: live ? backend.audioPosNs : 0
 
     function scrollToActive() {
         if (!autoFollow || backend.lines.length === 0) {
@@ -159,6 +152,7 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: backend.title !== "" ? backend.title : i18n("No active music")
+                        textFormat: Text.PlainText
                         color: "#ffffff"
                         font.family: "Noto Sans"
                         font.pixelSize: 14
@@ -170,6 +164,7 @@ Item {
                         Layout.fillWidth: true
                         visible: backend.artistsDisplay !== ""
                         text: backend.artistsDisplay
+                        textFormat: Text.PlainText
                         color: Qt.rgba(1, 1, 1, 0.68)
                         font.family: "Noto Sans"
                         font.pixelSize: 11
@@ -212,7 +207,51 @@ Item {
                     }
 
                     Rectangle {
+                        id: timingBtn
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
+                        width: 24
+                        height: 24
+                        radius: 12
+                        color: Qt.rgba(1, 1, 1, (timingMouse.containsMouse || root.syncOpen) ? 0.16 : 0.06)
+                        Behavior on color { ColorAnimation { duration: 120 } }
+
+                        Kirigami.Icon {
+                            anchors.centerIn: parent
+                            width: 14
+                            height: 14
+                            source: "chronometer"
+                            color: "#ffffff"
+                        }
+
+                        // Marks songs that have their own timing fix
+                        Rectangle {
+                            visible: backend.trackOffsetMs !== 0
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            width: 6
+                            height: 6
+                            radius: 3
+                            color: "#5ee6a0"
+                        }
+
+                        MouseArea {
+                            id: timingMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.syncOpen = !root.syncOpen
+                        }
+
+                        ToolTip.visible: timingMouse.containsMouse
+                        ToolTip.text: i18n("Lyric timing (%1)", backend.formatOffset(backend.offsetMs))
+                        ToolTip.delay: 400
+                    }
+
+                    Rectangle {
                         id: retryIconBtn
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
                         width: 24
                         height: 24
                         radius: 12
@@ -249,12 +288,16 @@ Item {
                         }
 
                         ToolTip.visible: retryIconMouse.containsMouse
-                        ToolTip.text: i18n("Retry lyric sync")
+                        ToolTip.text: backend.lines.length === 0 ? i18n("Retry lyric sync")
+                            : (backend.providerName === "" || backend.provider === "file") ? i18n("Wrong lyrics? Try another source")
+                            : i18n("Lyrics from %1. Wrong? Try another source", backend.providerName)
                         ToolTip.delay: 400
                     }
 
                     Rectangle {
                         id: cinemaBtn
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
                         visible: root.mainRoot !== null
                         width: 24
                         height: 24
@@ -320,8 +363,13 @@ Item {
                 Item {
                     id: lyricsViewport
                     anchors.fill: parent
-                    visible: false
+                    visible: backend.lines.length > 0
+                    // Hiding this and showing a copy would also take the mouse away from the list
                     layer.enabled: true
+                    layer.effect: MultiEffect {
+                        maskEnabled: true
+                        maskSource: listFadeMask
+                    }
 
                     ListView {
                         id: lyricsList
@@ -389,7 +437,7 @@ Item {
                                 width: parent.width - 4
                                 maxWidth: parent.width - 4
                                 tokens: lineDelegate.modelData.tokens
-                                displayPosNs: backend.displayPosNs
+                                displayPosNs: root.live ? backend.displayPosNs : 0
                                 lineActive: lineDelegate.isActive
                                 isPastLine: lineDelegate.isPast
                                 singleLine: false
@@ -400,7 +448,7 @@ Item {
                                 litColor: "#ffffff"
                                 accentColor: root.accentColor
                                 enableGlow: true
-                                splitLetters: lineDelegate.dist <= 1
+                                prepared: root.live && lineDelegate.dist <= 1
                                 glowLevel: lineDelegate.isActive ? 1.0 : 0.0
                                 Behavior on glowLevel { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
                                 glowStrength: 1.0
@@ -420,13 +468,6 @@ Item {
                             }
                         }
                     }
-                }
-
-                MultiEffect {
-                    anchors.fill: lyricsViewport
-                    source: lyricsViewport
-                    maskEnabled: true
-                    maskSource: listFadeMask
                 }
 
                 ColumnLayout {
@@ -456,7 +497,9 @@ Item {
                             if (!backend.hasTrack) {
                                 return backend.spotifyAuthNeeded
                                     ? i18n("Spotify Direct enabled — click Authorize Spotify in Widget Settings")
-                                    : i18n("Play a song to see synced lyrics");
+                                    : (backend.helperBroken
+                                        ? i18n("The widget's helper program does not start. Run install.sh again to rebuild it.")
+                                        : i18n("Play a song to see synced lyrics"));
                             }
                             if (backend.offline) return i18n("Offline and no saved lyrics for this song — retrying automatically when reconnected");
                             if (backend.retrying || backend.alt === "getting") return i18n("Fetching synced lyrics…");
@@ -549,7 +592,7 @@ Item {
                     height: 14
 
                     readonly property real ratio: backend.lengthNs > 0
-                        ? Math.max(0, Math.min(1, backend.displayPosNs / backend.lengthNs))
+                        ? Math.max(0, Math.min(1, root.audioPosNs / backend.lengthNs))
                         : 0
 
                     Rectangle {
@@ -601,7 +644,7 @@ Item {
                         color: Qt.rgba(1, 1, 1, 0.58)
                         font.family: "Noto Sans"
                         font.pixelSize: 10
-                        text: backend.formatTimeNs(backend.displayPosNs)
+                        text: backend.formatTimeNs(root.audioPosNs)
                     }
 
                     Row {
@@ -684,5 +727,19 @@ Item {
                 }
             }
         }
+    }
+
+    // Lyric timing tool over the lyrics (toggled by the stopwatch button in the header)
+    SyncPanel {
+        backend: root.backend
+        compact: true
+        z: 50
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        anchors.margins: 10
+        anchors.bottomMargin: 70
+        visible: root.syncOpen
+        onCloseRequested: root.syncOpen = false
     }
 }

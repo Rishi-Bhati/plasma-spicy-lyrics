@@ -6,22 +6,22 @@ Layout inside the store directory:
     .sync/<hash>.json             exact word-sync JSON {meta..., lines: [{time, line, words}]}
     .sync/index.json              aliases: "spotify:<id>" and "artist|title" -> <hash>
 
-Used as a module by spotifyDirect.py and as a CLI by LyricBackend.qml:
+Used as a module by lyricsFetch.py and spotifyDirect.py, and as a CLI by the widget:
     lyricsStore.py lookup --dir D --artist A --title T [--artists JSON] [--spotify-id ID] [--duration-ms N] [--url U]
-    lyricsStore.py save-waybar --dir D --id WAYBAR_ID [--force]
-    lyricsStore.py retry-waybar --id WAYBAR_ID
     lyricsStore.py stats --dir D
+    lyricsStore.py offset-get --artist A --title T
+    lyricsStore.py offset-set --artist A --title T --ms N      (N=0 forgets the song)
+    lyricsStore.py offset-clear
+
+Per-song lyric timing offsets live in OFFSETS_FILE (independent of the lyric folder, so they
+work even when saving lyrics is off): {"version": 1, "offsets": {"artist|title": {"ms": N, ...}}}
 """
 import argparse
 import fcntl
-import glob
-import gzip
 import hashlib
 import json
 import os
 import re
-import socket
-import subprocess
 import sys
 import time
 import unicodedata
@@ -30,7 +30,9 @@ from pathlib import Path
 
 STORE_VERSION = 1
 DEFAULT_DIR = "~/.local/share/plasma-spicy-lyrics/lyrics"
-WAYBAR_CACHE_DIR = Path.home() / ".cache" / "waybar-lyric"
+OFFSETS_FILE = "~/.local/share/plasma-spicy-lyrics/offsets.json"
+OFFSET_LIMIT_MS = 30000
+
 
 # ---- Title / artist normalisation --------------------------------------------
 
@@ -72,8 +74,32 @@ def norm_text(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+_VERSION_RES = {name: re.compile(rx, re.IGNORECASE) for name, rx in {
+    "live": r"\blive\b|\bunplugged\b|\bin concert\b",
+    "remix": r"\bremix(?:ed)?\b|\bmashup\b|\bbootleg\b|\bvip mix\b|\bclub mix\b",
+    "acoustic": r"\bacoustic\b|\bstripped\b|\bpiano version\b",
+    "instrumental": r"\binstrumental\b|\bkaraoke\b|\bbacking track\b",
+    "speed": r"\bsped[ -]?up\b|\bspeed up\b|\bslowed\b|\bnightcore\b|\breverb\b|\b8d\b|\blo-?fi\b",
+    "cover": r"\bcover\b|\btribute\b|\bmade famous\b",
+    "demo": r"\bdemo\b",
+    "rerecorded": r"\b\w+['’]s version\b|\bre-?recorded\b",
+}.items()}
+
+
+def version_tags(title: str) -> set:
+    """Which version of a song this is. Such words only count outside the actual name ("Live
+    Forever" is not a live version)."""
+    extra = " ".join(re.findall(r"[(\[（]([^)\]）]*)[)\]）]", title or ""))
+    extra += " " + " ".join(re.split(r"\s+[-–—|]\s+", title or "")[1:])
+    return {name for name, rx in _VERSION_RES.items() if rx.search(extra)}
+
+
 def track_key(artist: str, title: str) -> str:
-    return norm_text(primary_artist(artist)) + "|" + norm_text(clean_title(title))
+    clean = clean_title(title)
+    # clean_title() drops "(Acoustic Version)" and the like; that is a different recording, which
+    # must not share its lyrics and timing with the original.
+    lost = version_tags(title) - version_tags(clean)
+    return norm_text(primary_artist(artist)) + "|" + norm_text(clean) + "".join("#" + t for t in sorted(lost))
 
 
 def spotify_id_from(value: str) -> str:
@@ -283,6 +309,17 @@ def parse_lrc(text: str):
                 lines.append({"time": ts, "line": " ".join(p for p in plain if p), "words": words})
             else:
                 lines.append({"time": ts, "line": content})
+    try:
+        shift = int(float(meta.get("offset") or 0) * 1_000_000)  # [offset:+500] = half a second earlier
+    except ValueError:
+        shift = 0
+    if shift:
+        for l in lines[1:]:
+            l["time"] = max(0, l["time"] - shift)
+            for w in l.get("words") or []:
+                for k in ("start", "end"):
+                    if w[k] > 0:
+                        w[k] = max(0, w[k] - shift)
     lines.sort(key=lambda x: x["time"])
     return lines, meta
 
@@ -299,8 +336,20 @@ def _load_sync(base: Path, h: str):
     return None
 
 
+def _keep_own_file(path: Path, existing):
+    """Lyrics the user wrote or edited are moved aside before they are replaced."""
+    try:
+        ours = existing and path.name == existing.get("lrcFile") \
+            and path.read_text(encoding="utf-8", errors="replace") == to_lrc(existing["lines"], existing)
+        if path.exists() and not ours:
+            os.replace(path, path.with_name(path.name + ".bak"))
+    except (OSError, KeyError, ValueError):
+        pass
+
+
 def save(store_dir, lines, title: str, artist: str, artists=None, album: str = "", duration_ms: int = 0,
-         spotify_id: str = "", source: str = "", force: bool = False) -> dict:
+         spotify_id: str = "", source: str = "", force: bool = False, trusted: bool = False,
+         fetcher: int = 0) -> dict:
     """Persist lyrics. Returns {"saved": bool, "reason"?, "lrc"?, "sync"?}.
 
     Without force, an existing copy is only replaced when the new lyrics are at least as good
@@ -346,6 +395,9 @@ def save(store_dir, lines, title: str, artist: str, artists=None, album: str = "
             "spotifyId": sid or (existing or {}).get("spotifyId", ""),
             "source": source,
             "savedAt": int(time.time()),
+            "checkedAt": int(time.time()) if fetcher else 0,
+            "trusted": bool(trusted),
+            "fetcher": int(fetcher),
             "lrcFile": lrc_name,
             "quality": q,
         }
@@ -356,6 +408,7 @@ def save(store_dir, lines, title: str, artist: str, artists=None, album: str = "
                 (base / old_lrc).unlink()
             except Exception:
                 pass
+        _keep_own_file(base / lrc_name, existing)
         _atomic_write(base / lrc_name, to_lrc(lines, {"title": title, "artist": display_artist, "album": album, "durationMs": duration_ms}))
         _atomic_write(_sync_dir(base) / f"{h}.json", json.dumps(dict(meta, lines=lines), ensure_ascii=False, separators=(",", ":")))
 
@@ -368,8 +421,36 @@ def save(store_dir, lines, title: str, artist: str, artists=None, album: str = "
     return {"saved": True, "lrc": str(base / lrc_name), "sync": str(_sync_dir(base) / f"{h}.json"), "quality": q}
 
 
+def mark_checked(store_dir, h: str, trusted: bool):
+    """Remember that a saved copy was compared with what is online now."""
+    base = resolve_dir(store_dir)
+    if not h:
+        return
+    with _locked(base):
+        data = _load_sync(base, h)
+        if data:
+            data.update(checkedAt=int(time.time()), trusted=bool(trusted))
+            _atomic_write(_sync_dir(base) / f"{h}.json", json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+
+
 def _duration_ok(entry_ms: int, want_ms: int) -> bool:
-    return entry_ms <= 0 or want_ms <= 0 or abs(entry_ms - want_ms) <= 10000
+    return entry_ms <= 0 or want_ms <= 0 or abs(entry_ms - want_ms) <= 5000
+
+
+def _stored(base: Path, h: str, data: dict) -> dict:
+    """A saved song. If its .lrc was edited after we wrote it, the user's edit is what counts."""
+    lrc = base / str(data.get("lrcFile") or "")
+    try:
+        if data.get("lrcFile") and lrc.stat().st_mtime > float(data.get("savedAt") or 0) + 5:
+            text = lrc.read_text(encoding="utf-8", errors="replace")
+            if text != to_lrc(data["lines"], data):
+                lines, _m = parse_lrc(text)
+                if _real_lines(lines):
+                    return {"lines": lines, "file": str(lrc), "source": "lrc-file", "meta": _meta(data)}
+    except OSError:
+        pass
+    return {"lines": data["lines"], "file": str(_sync_dir(base) / f"{h}.json"), "source": "store",
+            "meta": dict(_meta(data), hash=h)}
 
 
 def _lookup_lrc_files(base: Path, keys, duration_ms: int):
@@ -413,7 +494,7 @@ def lookup(store_dir, title: str, artist: str, artists=None, spotify_id: str = "
         if h:
             data = _load_sync(base, h)
             if data:
-                return {"lines": data["lines"], "file": str(_sync_dir(base) / f"{h}.json"), "source": "store", "meta": _meta(data)}
+                return _stored(base, h, data)
 
     artist_cands = []
     for a in list(artists or []) + [artist]:
@@ -432,7 +513,7 @@ def lookup(store_dir, title: str, artist: str, artists=None, spotify_id: str = "
                 continue
             data = _load_sync(base, h)
             if data and _duration_ok(int(data.get("durationMs") or 0), int(duration_ms or 0)):
-                return {"lines": data["lines"], "file": str(_sync_dir(base) / f"{h}.json"), "source": "store", "meta": _meta(data)}
+                return _stored(base, h, data)
 
     return _lookup_lrc_files(base, keys, duration_ms)
 
@@ -450,97 +531,80 @@ def stats(store_dir) -> dict:
     return {"dir": str(base), "lrc": lrc, "sync": sync, "count": max(lrc, sync)}
 
 
-# ---- waybar-lyric (MPRIS path) helpers ------------------------------------------
+# ---- Per-song timing offsets ------------------------------------------------------------
 
-def _waybar_cache_files(waybar_id: str):
-    if not waybar_id:
-        return []
-    pattern = str(WAYBAR_CACHE_DIR / (glob.escape(waybar_id) + ".*.json.gz"))
-    files = glob.glob(pattern)
-    files.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return files
+def _offsets_path(path: str = "") -> Path:
+    return resolve_dir(path or OFFSETS_FILE)
 
 
-def read_waybar_cache(waybar_id: str, wait_s: float = 3.0):
-    """Returns (metadata, lines) for a waybar-lyric track id, reading its cache (or `export`)."""
-    deadline = time.monotonic() + max(0.0, wait_s)
-    while True:
-        for path in _waybar_cache_files(waybar_id):
-            try:
-                with gzip.open(path, "rt", encoding="utf-8") as f:
-                    data = json.load(f)
-                lines = data.get("lyrics") or []
-                if _real_lines(lines):
-                    return data.get("metadata") or {}, lines
-            except Exception:
-                continue
-        if time.monotonic() >= deadline:
-            break
-        time.sleep(0.4)
-    exe = _waybar_lyric_bin()
-    if exe:
+@contextmanager
+def _offsets_locked(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path.with_name("." + path.name + ".lock")), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
         try:
-            res = subprocess.run([exe, "-q", "export", "-f", "json", waybar_id], capture_output=True, text=True, timeout=6)
-            data = json.loads(res.stdout or "{}")
-            lines = data.get("lyrics") or []
-            if _real_lines(lines):
-                return data.get("metadata") or {}, lines
-        except Exception:
-            pass
-    return None, None
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
-def _waybar_lyric_bin():
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        p = os.path.join(d, "waybar-lyric")
-        if os.access(p, os.X_OK):
-            return p
-    p = os.path.expanduser("~/.local/bin/waybar-lyric")
-    return p if os.access(p, os.X_OK) else ""
+def _read_offsets(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        offs = data.get("offsets") if isinstance(data, dict) else None
+        return offs if isinstance(offs, dict) else {}
+    except Exception:
+        return {}
 
 
-def save_from_waybar(store_dir, waybar_id: str, force: bool = False) -> dict:
-    meta, lines = read_waybar_cache(waybar_id)
-    if not lines:
-        return {"saved": False, "reason": "no-waybar-cache"}
-    artists = meta.get("artists") or ([meta.get("artist")] if meta.get("artist") else [])
-    return save(
-        store_dir,
-        lines,
-        title=meta.get("title") or "",
-        artist=meta.get("artist") or "",
-        artists=artists,
-        album=meta.get("album") or "",
-        duration_ms=int(meta.get("length") or 0) // 1_000_000,
-        spotify_id=meta.get("url") or "",
-        source="waybar-lyric",
-        force=force,
-    )
+def offset_key(artist: str, title: str) -> str:
+    """Same key as the lyric store, so remixes/"feat." variants share one offset."""
+    if not norm_text(clean_title(title)):
+        return ""
+    return track_key(artist, title)
 
 
-def is_online(timeout: float = 1.5) -> bool:
-    for host in ("lrclib.net", "1.1.1.1"):
-        try:
-            with socket.create_connection((host, 443), timeout=timeout):
-                return True
-        except OSError:
-            continue
-    return False
+def get_offset(artist: str, title: str, path: str = "") -> dict:
+    key = offset_key(artist, title)
+    if not key:
+        return {"key": "", "ms": 0, "found": False}
+    entry = _read_offsets(_offsets_path(path)).get(key)
+    try:
+        ms = int(entry.get("ms", 0)) if isinstance(entry, dict) else 0
+    except (TypeError, ValueError):
+        ms = 0
+    return {"key": key, "ms": ms, "found": isinstance(entry, dict)}
 
 
-def retry_waybar(waybar_id: str) -> dict:
-    """Drop waybar-lyric's cached copy of one track so a bridge restart refetches it online.
-    Does nothing while offline, so a retry never loses the only copy."""
-    online = is_online()
-    removed = 0
-    if online:
-        for p in _waybar_cache_files(waybar_id):
-            try:
-                os.unlink(p)
-                removed += 1
-            except OSError:
-                pass
-    return {"online": online, "removed": removed}
+def set_offset(artist: str, title: str, ms: int, path: str = "") -> dict:
+    key = offset_key(artist, title)
+    if not key:
+        return {"key": "", "ms": 0, "saved": False}
+    ms = max(-OFFSET_LIMIT_MS, min(OFFSET_LIMIT_MS, int(ms)))
+    p = _offsets_path(path)
+    with _offsets_locked(p):
+        offs = _read_offsets(p)
+        if ms == 0:
+            offs.pop(key, None)
+        else:
+            offs[key] = {"ms": ms, "artist": artist or "", "title": title or "", "updated": int(time.time())}
+        _atomic_write(p, json.dumps({"version": 1, "offsets": offs}, ensure_ascii=False, indent=1, sort_keys=True))
+    return {"key": key, "ms": ms, "saved": True}
+
+
+def clear_offsets(path: str = "") -> dict:
+    p = _offsets_path(path)
+    with _offsets_locked(p):
+        n = len(_read_offsets(p))
+        _atomic_write(p, json.dumps({"version": 1, "offsets": {}}))
+    return {"cleared": n}
+
+
+def count_offsets(path: str = "") -> int:
+    return len(_read_offsets(_offsets_path(path)))
 
 
 # ---- CLI ----------------------------------------------------------------------------
@@ -559,19 +623,26 @@ def _cli(argv=None) -> int:
     lk.add_argument("--duration-ms", type=int, default=0)
     lk.add_argument("--tag", default="")
 
-    sw = sub.add_parser("save-waybar")
-    sw.add_argument("--dir", default=DEFAULT_DIR)
-    sw.add_argument("--id", required=True)
-    sw.add_argument("--force", action="store_true")
-    sw.add_argument("--tag", default="")
-
-    rw = sub.add_parser("retry-waybar")
-    rw.add_argument("--id", required=True)
-    rw.add_argument("--tag", default="")
-
     st = sub.add_parser("stats")
     st.add_argument("--dir", default=DEFAULT_DIR)
     st.add_argument("--tag", default="")
+
+    og = sub.add_parser("offset-get")
+    og.add_argument("--artist", default="")
+    og.add_argument("--title", default="")
+    og.add_argument("--file", default="")
+    og.add_argument("--tag", default="")
+
+    os_ = sub.add_parser("offset-set")
+    os_.add_argument("--artist", default="")
+    os_.add_argument("--title", default="")
+    os_.add_argument("--ms", type=int, required=True)
+    os_.add_argument("--file", default="")
+    os_.add_argument("--tag", default="")
+
+    oc = sub.add_parser("offset-clear")
+    oc.add_argument("--file", default="")
+    oc.add_argument("--tag", default="")
 
     a = ap.parse_args(argv)
     out = {}
@@ -587,12 +658,15 @@ def _cli(argv=None) -> int:
             out = {"found": bool(res)}
             if res:
                 out.update({"lines": res["lines"], "file": res["file"], "source": res["source"]})
-        elif a.cmd == "save-waybar":
-            out = save_from_waybar(a.dir, a.id, a.force)
-        elif a.cmd == "retry-waybar":
-            out = retry_waybar(a.id)
         elif a.cmd == "stats":
             out = stats(a.dir)
+            out["offsets"] = count_offsets()
+        elif a.cmd == "offset-get":
+            out = get_offset(a.artist, a.title, a.file)
+        elif a.cmd == "offset-set":
+            out = set_offset(a.artist, a.title, a.ms, a.file)
+        elif a.cmd == "offset-clear":
+            out = clear_offsets(a.file)
     except Exception as exc:
         out = {"error": str(exc)}
     sys.stdout.write(json.dumps(out, ensure_ascii=False, separators=(",", ":")) + "\n")

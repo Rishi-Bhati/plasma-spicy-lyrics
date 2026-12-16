@@ -1,14 +1,15 @@
 import QtQuick
-import QtQuick.Effects
 
 // Karaoke lyric line in the spirit of Beautiful Lyrics:
-//  - every word is split into letters positioned from real font advances (kerning preserved)
 //  - a soft white sweep lights the letters one by one (eased, no hard clip edge)
 //  - each letter lifts / swells on its own smooth curve and settles gracefully, so the
 //    motion travels through the word as a wave instead of the whole word popping
-//  - scale is applied per letter around its baseline, so nothing grows into its neighbours
-//  - one aligned blur halo per glowing word (no offset ghost copies)
+//  - a soft halo around the words that are sung
 // All motion is a pure function of displayPosNs: no Behaviors, no timers, no snapping.
+//
+// A word at rest is a plain Text. The words of the active line (and its neighbours, see
+// `prepared`) are captured once as a texture, and shaders/word.frag does all of the above with
+// it. Per frame that costs a handful of numbers for the one or two words that are moving.
 Item {
     id: root
 
@@ -25,8 +26,8 @@ Item {
     property bool singleLine: false
     property real maxWidth: 380
     property bool enableGlow: true
-    // Build per-letter items even while the line is idle, so activating it needs no rebuild
-    property bool splitLetters: lineActive
+    // Have the textures ready while the line is still idle, so activating it costs nothing
+    property bool prepared: lineActive
     // 0..1 master fade for the halo (lets the popup fade glow out instead of popping it)
     property real glowLevel: 1.0
 
@@ -47,8 +48,6 @@ Item {
     readonly property double glowReleaseNs: 1100000000
     readonly property double maxTailNs: 120000000 // how far the light may glide into a pause
 
-    property real activeWordX: 0
-    property real activeWordWidth: 0
     // Word centres (x) after layout, used for a continuous focus point
     property var wordCenters: []
     // Glides at a steady pace from one word's centre to the next between their start times,
@@ -116,20 +115,13 @@ Item {
         const p = clamp01(x);
         return p < 0.78 ? 1.1236 * p : 1 - 2.5536 * (1 - p) * (1 - p);
     }
-    // Soft swell: 0 -> 1 (at ~0.4) -> 0, zero slope at both ends (spring-like settle)
-    function swell(a) {
-        if (a <= 0 || a >= 1) {
-            return 0;
-        }
-        const s = Math.sin(Math.PI * a);
-        return s * s * Math.exp(-2 * a) * 2.4606;
-    }
-    function mixColor(a, b, t) {
-        return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t);
-    }
 
-    // Scripts that need shaping (combining marks, RTL, Indic, Thai, emoji, ...) stay whole.
-    readonly property var complexScript: /[̀-ͯ҃-҉֑-ࣿऀ-෿฀-࿿က-႟ᄀ-ᇿក-៿᪰-᫿᷀-᷿‌‍⃐-⃿︀-️︠-︯\uD800-\uDFFF]/
+    readonly property var rtlScript: /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/
+    // Like a paragraph of text: the first word with letters decides
+    readonly property bool rightToLeft: {
+        const first = (tokens || []).find(t => /[A-Za-z\u00c0-\u1fff\u3040-\uffff]/.test(String(t.text || "")));
+        return first !== undefined && rtlScript.test(first.text);
+    }
 
     function buildWords(toks, metricsHeight) {
         const out = [];
@@ -141,18 +133,6 @@ Item {
             const tk = toks[i];
             const text = String(tk.text || "");
             const textW = fm.advanceWidth(text);
-            const split = text.length > 0 && !root.complexScript.test(text);
-            const units = [];
-            if (split) {
-                let prev = 0;
-                for (let c = 0; c < text.length; c++) {
-                    const next = fm.advanceWidth(text.substring(0, c + 1));
-                    units.push({ ch: text.charAt(c), x: prev, w: Math.max(0, next - prev) });
-                    prev = next;
-                }
-            } else {
-                units.push({ ch: text, x: 0, w: textW });
-            }
             const startNs = Number(tk.startNs || 0);
             const endNs = Math.max(startNs + 1, Number(tk.endNs || startNs + 1));
             // Let the light settle a little into the following pause instead of halting
@@ -164,10 +144,8 @@ Item {
                 startNs: startNs,
                 endNs: endNs,
                 sweepNs: endNs - startNs + tailNs,
-                split: split,
-                n: units.length,
-                units: units,
-                whole: [{ ch: text, x: 0, w: textW }],
+                n: Math.max(1, text.length),
+                rtl: root.rtlScript.test(text),
                 textW: textW,
                 width: textW + (tk.hasSpaceAfter ? spaceW : 0),
                 height: metricsHeight
@@ -176,41 +154,16 @@ Item {
         return out;
     }
 
-    function container() {
-        return singleLine ? singleRepeater : flowRepeater;
-    }
-
-    function updateActiveBounds() {
-        if (typeof container !== "function") {
-            return;
-        }
-        const rep = container();
-        if (!rep || rep.count === 0) {
-            return;
-        }
-        const idx = Math.max(0, Math.min(rep.count - 1, activeIndex));
-        const item = rep.itemAt(idx);
-        if (item) {
-            root.activeWordX = item.x;
-            root.activeWordWidth = item.width;
-        }
-    }
-
     function updateCenters() {
-        if (typeof container !== "function") {
-            return;
-        }
-        const rep = container();
+        const rep = singleLine ? singleRepeater : flowRepeater;
         const out = [];
         for (let i = 0; rep && i < rep.count; i++) {
             const item = rep.itemAt(i);
             out.push(item ? item.x + item.width * 0.5 : 0);
         }
         root.wordCenters = out;
-        updateActiveBounds();
     }
 
-    onActiveIndexChanged: updateActiveBounds()
     onWordsChanged: Qt.callLater(updateCenters)
     onContentWidthChanged: Qt.callLater(updateCenters)
 
@@ -220,27 +173,17 @@ Item {
         Item {
             id: word
             required property var modelData
-            required property int index
 
             readonly property var d: modelData
-            readonly property bool animated: root.lineActive
-            readonly property bool lettered: root.splitLetters && d.split
-            readonly property int n: lettered ? d.n : 1
+            readonly property bool animated: root.lineActive || (root.prepared && root.glowLevel > 0)
+            // Never ask an item for its `visible`: these lines live in a layer, hidden themselves
+            readonly property bool shaded: animated && sung.status === Loader.Ready
             readonly property double dur: d.endNs - d.startNs
-            readonly property double sweepDur: d.sweepNs
-            readonly property double waveDur: Math.max(sweepDur * 1.2, root.minWaveNs + n * 40000000)
+            readonly property double waveDur: Math.max(d.sweepNs * 1.2, root.minWaveNs + d.n * 40000000)
             readonly property double settleNs: Math.max(waveDur, dur + root.glowReleaseNs)
             // Time since the word started, clamped so finished / future words stop changing.
             readonly property double t: Math.max(-1, Math.min(root.pos - d.startNs, settleNs + 1))
 
-            readonly property real progress: root.clamp01(t / sweepDur)
-            readonly property real eased: root.glide(progress)
-            // Light front (centre of the soft edge) and motion wave, both measured in letters.
-            // Starts just before letter 0 and reaches letter n-1 cleanly at progress = 1.
-            readonly property real sweep: eased * (n - 1 + root.sweepEdge) - root.sweepEdge * 0.5
-            readonly property real wave: root.glide(t / waveDur) * (n - 1 + root.waveWidth)
-            // Long, held words get a bigger float (Beautiful Lyrics "emphasis")
-            readonly property real amp: root.motion * (0.55 + 0.45 * root.clamp01((dur - 250000000) / 900000000))
             readonly property real glow: {
                 if (!root.enableGlow || root.glowLevel <= 0 || t <= 0) {
                     return 0;
@@ -252,101 +195,72 @@ Item {
 
             width: d.width
             height: d.height
+            readonly property real textX: root.rightToLeft ? d.width - d.textW : 0 // the space comes after
 
-            // Aligned halo: blurred copies of exactly these letters, drawn behind them.
-            // A tight inner bloom gives the bright white edge, a wide one the soft aura.
-            Loader {
-                anchors.fill: letters
-                active: word.glow > 0.004
-                sourceComponent: Item {
-                    MultiEffect {
-                        anchors.fill: parent
-                        source: letters
-                        autoPaddingEnabled: true
-                        blurEnabled: true
-                        blur: 1.0
-                        blurMax: root.glowRadius * 2
-                        opacity: Math.min(1, word.glow * root.glowStrength)
-                    }
-                    MultiEffect {
-                        anchors.fill: parent
-                        source: letters
-                        autoPaddingEnabled: true
-                        blurEnabled: true
-                        blur: 1.0
-                        blurMax: Math.max(3, Math.round(root.glowRadius * 0.5))
-                        opacity: Math.min(1, word.glow * root.glowStrength * 0.85)
-                    }
-                }
+            Text {
+                visible: !word.shaded
+                x: word.textX
+                text: word.d.text
+                textFormat: Text.PlainText
+                renderType: Text.QtRendering
+                font: fm.font
+                color: root.isPastLine ? root.litColor : root.baseColor
+                y: root.isPastLine ? -root.fontSize * root.restLift * root.motion : 0
             }
 
-            Item {
-                id: letters
-                width: word.d.textW
-                height: word.height
+            Loader {
+                id: sung
+                active: root.prepared && word.d.text !== ""
+                visible: word.shaded
+                x: word.textX - root.pad // with room for the halo and the lift
+                y: -root.pad
+                sourceComponent: ShaderEffect {
+                    id: effect
+                    width: Math.ceil(word.d.textW) + 2 * root.pad
+                    height: Math.ceil(word.d.height) + 2 * root.pad
 
-                Repeater {
-                    model: word.lettered ? word.d.units : word.d.whole
+                    // Starts just before letter 0 and reaches the last letter cleanly at the end.
+                    readonly property real sweep: root.glide(word.t / word.d.sweepNs) * (word.d.n - 1 + root.sweepEdge)
+                        - root.sweepEdge * 0.5
+                    readonly property real wave: root.glide(word.t / word.waveDur) * (word.d.n - 1 + root.waveWidth)
+                    readonly property real sweepEdge: root.sweepEdge
+                    readonly property real waveWidth: root.waveWidth
+                    // Long, held words get a bigger float (Beautiful Lyrics "emphasis")
+                    readonly property real amp: root.motion
+                        * (0.55 + 0.45 * root.clamp01((word.dur - 250000000) / 900000000))
+                    readonly property real restLift: root.fontSize * root.restLift * root.motion
+                    readonly property real peakLift: root.fontSize * root.peakLift * amp
+                    readonly property real swell: root.peakScale * amp
+                    readonly property real glow: Math.min(1, word.glow * root.glowStrength)
+                    readonly property real glowRadius: root.glowRadius
+                    readonly property real letters: word.d.n
+                    readonly property real direction: word.d.rtl ? -1 : 1
+                    readonly property real pad: root.pad
+                    readonly property real texelsPerPx: root.textureScale
+                    readonly property size size: Qt.size(width, height)
+                    readonly property color baseColor: root.baseColor
+                    readonly property color litColor: root.litColor
+                    readonly property Item source: glyphs
 
-                    delegate: Item {
-                        id: unit
-                        required property var modelData
-                        required property int index
+                    fragmentShader: Qt.resolvedUrl("shaders/word.frag.qsb")
 
-                        readonly property bool sweepMode: word.animated && !word.lettered
-                        readonly property real lit: word.animated
-                            ? (word.lettered ? root.smooth((word.sweep - index) / root.sweepEdge + 0.5) : 0)
-                            : (root.isPastLine ? 1 : 0)
-                        readonly property real phase: word.animated
-                            ? root.clamp01((word.wave - index) / root.waveWidth)
-                            : (root.isPastLine ? 1 : 0)
-                        readonly property real bump: root.swell(phase)
-
-                        x: modelData.x
-                        width: modelData.w
-                        height: word.height
-                        y: -root.fontSize * (root.restLift * root.motion * root.smooth(phase) + root.peakLift * word.amp * bump)
-                        scale: 1 + root.peakScale * word.amp * bump
-                        transformOrigin: Item.Bottom
-
+                    Item {
+                        id: glyphs
+                        width: effect.width
+                        height: effect.height
+                        visible: false
+                        layer.enabled: true
+                        layer.mipmap: true
+                        layer.smooth: true
+                        layer.textureSize: Qt.size(Math.ceil(width * root.textureScale), Math.ceil(height * root.textureScale))
                         Text {
-                            text: unit.modelData.ch
+                            x: root.pad
+                            y: root.pad
+                            text: word.d.text
+                            textFormat: Text.PlainText
                             renderType: Text.QtRendering
-                            font.family: root.fontFamily
-                            font.pixelSize: root.fontSize
-                            font.weight: root.fontWeight
-                            color: root.mixColor(root.baseColor, root.litColor, unit.lit)
-                        }
-
-                        // Unsplittable words (complex scripts): soft two-step gradient sweep
-                        Item {
-                            visible: unit.sweepMode && word.progress > 0
-                            clip: true
-                            height: parent.height
-                            width: Math.max(0, word.eased * (unit.width + root.fontSize) - root.fontSize * 0.5)
-                            opacity: 0.55
-                            Text {
-                                text: unit.modelData.ch
-                                renderType: Text.QtRendering
-                                font.family: root.fontFamily
-                                font.pixelSize: root.fontSize
-                                font.weight: root.fontWeight
-                                color: root.litColor
-                            }
-                        }
-                        Item {
-                            visible: unit.sweepMode && word.progress > 0
-                            clip: true
-                            height: parent.height
-                            width: Math.max(0, word.eased * (unit.width + root.fontSize) - root.fontSize)
-                            Text {
-                                text: unit.modelData.ch
-                                renderType: Text.QtRendering
-                                font.family: root.fontFamily
-                                font.pixelSize: root.fontSize
-                                font.weight: root.fontWeight
-                                color: root.litColor
-                            }
+                            font: fm.font
+                            color: "#ffffff"
                         }
                     }
                 }
@@ -354,10 +268,15 @@ Item {
         }
     }
 
+    // Small type is captured at twice the size: it lands between pixels when it moves.
+    readonly property real textureScale: Screen.devicePixelRatio * (fontSize < 32 ? 2 : 1)
+    readonly property int pad: Math.ceil(glowRadius * 1.5) + 2
+
     Row {
         id: singleRow
         visible: root.singleLine
         spacing: 0
+        layoutDirection: root.rightToLeft ? Qt.RightToLeft : Qt.LeftToRight
 
         Repeater {
             id: singleRepeater
@@ -371,8 +290,7 @@ Item {
         visible: !root.singleLine
         width: root.maxWidth
         spacing: 0
-        layoutDirection: Qt.LeftToRight
-        flow: Flow.LeftToRight
+        layoutDirection: root.rightToLeft ? Qt.RightToLeft : Qt.LeftToRight
 
         Repeater {
             id: flowRepeater

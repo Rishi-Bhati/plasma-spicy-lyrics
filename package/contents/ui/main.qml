@@ -35,19 +35,23 @@ PlasmoidItem {
     readonly property color effectiveDominant: "#14161b"
     readonly property alias backend: lyricBackend
     property bool cinemaOpen: false
+    readonly property string cinemaScreen: cinemaLoader.item ? cinemaLoader.item.screenName : ""
 
     LyricBackend {
         id: lyricBackend
         players: Plasmoid.configuration.players
         profanityFilter: Plasmoid.configuration.profanityFilter
-        offsetMs: Plasmoid.configuration.lyricOffsetMs
+        globalOffsetMs: Plasmoid.configuration.lyricOffsetMs
         spotifyEnabled: Plasmoid.configuration.spotifyEnabled
         spotifyClientId: Plasmoid.configuration.spotifyClientId
         spotifyClientSecret: Plasmoid.configuration.spotifyClientSecret
-        spotifyRedirectUri: Plasmoid.configuration.spotifyRedirectUri
         saveLyrics: Plasmoid.configuration.saveLyrics
         lyricsSaveDir: Plasmoid.configuration.lyricsSaveDir
-        animationNeeded: main.expanded || main.cinemaOpen || !Plasmoid.configuration.hideWhenIdle || lyricBackend.hasTrack
+        maxFps: Plasmoid.configuration.maxFps
+        // Each view knows whether anybody can see it
+        animationNeeded: main.cinemaOpen
+            || Boolean(main.compactRepresentationItem && main.compactRepresentationItem.live)
+            || Boolean(main.fullRepresentationItem && main.fullRepresentationItem.live)
     }
 
     Loader {
@@ -56,6 +60,12 @@ PlasmoidItem {
         sourceComponent: CinemaWindow {
             backend: main.backend
             mainRoot: main
+            cinemaTheme: Plasmoid.configuration.cinemaTheme
+            // Theme picker in the full-screen window: persist the choice so
+            // settings and the window stay in sync (and it survives restarts).
+            onThemeChangeRequested: function(theme) {
+                Plasmoid.configuration.cinemaTheme = theme;
+            }
         }
     }
 

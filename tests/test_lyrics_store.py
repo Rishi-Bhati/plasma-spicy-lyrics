@@ -3,13 +3,13 @@
 
 Run:  python3 -m unittest discover -s tests -v
 """
-import gzip
 import json
 import os
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -109,7 +109,7 @@ class StoreTests(unittest.TestCase):
         hit = store.lookup(self.dir, "whatever", "nobody", [], "1lbgzcPf6wgB4Z5Iz2qE8x", 149706)
         self.assertIsNotNone(hit)
         self.assertEqual(hit["lines"], lines)
-        # MPRIS (waybar-lyric metadata from e.g. VLC/Brave): artist + cleaned title, no id
+        # MPRIS (e.g. VLC/Brave): artist + cleaned title, no id
         hit = store.lookup(self.dir, "City of Stars", "Ryan Gosling", ["Ryan Gosling"], "", 149000)
         self.assertIsNotNone(hit)
         hit = store.lookup(self.dir, 'City Of Stars - From "La La Land" Soundtrack', "Emma Stone",
@@ -140,7 +140,7 @@ class StoreTests(unittest.TestCase):
         good = full_lyrics(30, words=True)
         partial = full_lyrics(30, words=False)[:8]  # 7 lines that stop early
         store.save(self.dir, good, title="Song", artist="Artist", duration_ms=150000)
-        res = store.save(self.dir, partial, title="Song", artist="Artist", duration_ms=150000, source="waybar-lyric")
+        res = store.save(self.dir, partial, title="Song", artist="Artist", duration_ms=150000, source="lrclib")
         self.assertFalse(res["saved"])
         self.assertEqual(store.lookup(self.dir, "Song", "Artist")["lines"], good)
         # Retry Sync forces the overwrite
@@ -172,30 +172,60 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(store.is_complete(partial, 149706))
         self.assertTrue(store.is_complete(full_lyrics(), 149706))
 
-    def test_cli_waybar_save_and_lookup(self):
-        cache = Path(self.tmp.name) / "wl-cache"
-        cache.mkdir()
-        wid = "Vlc-abcdef-Local-Song"
-        meta = {"player": "org.mpris.MediaPlayer2.vlc", "id": wid, "artist": "Local Artist", "artists": ["Local Artist"],
-                "title": "Local Song", "album": "LP", "url": "file:///music/song.flac", "length": 150000 * NS}
-        with gzip.open(cache / f"{wid}.9.json.gz", "wt", encoding="utf-8") as f:
-            json.dump({"metadata": meta, "lyrics": full_lyrics()}, f)
-        env = dict(os.environ, HOME=self.tmp.name)
-        (Path(self.tmp.name) / ".cache").mkdir()
-        os.symlink(cache, Path(self.tmp.name) / ".cache" / "waybar-lyric")
+    def test_cli_lookup_and_stats(self):
+        store.save(self.dir, full_lyrics(), title="Local Song", artist="Local Artist", duration_ms=150000)
         script = str(TOOLS / "lyricsStore.py")
-        out = subprocess.run([sys.executable, script, "save-waybar", "--dir", self.dir, "--id", wid],
-                             capture_output=True, text=True, env=env, timeout=20)
-        res = json.loads(out.stdout)
-        self.assertTrue(res.get("saved"), out.stdout + out.stderr)
         out = subprocess.run([sys.executable, script, "lookup", "--dir", self.dir, "--title", "Local Song",
                               "--artist", "Local Artist", "--artists", '["Local Artist"]', "--duration-ms", "150000"],
-                             capture_output=True, text=True, env=env, timeout=20)
+                             capture_output=True, text=True, timeout=20)
         res = json.loads(out.stdout)
         self.assertTrue(res["found"])
         self.assertEqual(len(res["lines"]), 31)
         out = subprocess.run([sys.executable, script, "stats", "--dir", self.dir], capture_output=True, text=True, timeout=20)
         self.assertEqual(json.loads(out.stdout)["count"], 1)
+
+    def test_versions_of_a_song_are_kept_apart(self):
+        for title, n in (("Song", 30), ("Song (Acoustic Version)", 20), ("Song (Taylor's Version)", 25), ("Song - Live", 15)):
+            store.save(self.dir, full_lyrics(n), title=title, artist="Artist", duration_ms=150000)
+        for title, n in (("Song", 30), ("Song (Acoustic Version)", 20), ("Song (Taylor's Version)", 25), ("Song - Live", 15)):
+            self.assertEqual(len(store.lookup(self.dir, title, "Artist")["lines"]), n + 1, title)
+
+    def test_edited_file_wins_and_is_never_lost(self):
+        store.save(self.dir, full_lyrics(), title="Song", artist="Artist", duration_ms=150000)
+        lrc = Path(self.dir, "Artist - Song.lrc")
+        lrc.write_text("[00:01.00]my own words\n", encoding="utf-8")
+        os.utime(lrc, (time.time() + 60, time.time() + 60))
+        hit = store.lookup(self.dir, "Song", "Artist")
+        self.assertEqual((hit["source"], hit["lines"][-1]["line"]), ("lrc-file", "my own words"))
+        store.save(self.dir, full_lyrics(), title="Song", artist="Artist", duration_ms=150000, force=True)
+        self.assertIn("my own words", Path(self.dir, "Artist - Song.lrc.bak").read_text(encoding="utf-8"))
+        store.save(self.dir, full_lyrics(20), title="Song", artist="Artist", duration_ms=150000, force=True)
+        self.assertIn("my own words", Path(self.dir, "Artist - Song.lrc.bak").read_text(encoding="utf-8"))
+
+
+class OffsetTests(unittest.TestCase):
+    def test_offset_roundtrip_shared_key_and_forget(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = os.path.join(td, "offsets.json")
+            self.assertEqual(store.get_offset("ABBA", "Angeleyes", f)["ms"], 0)
+            store.set_offset("ABBA", "Angeleyes", 340, f)
+            # feat./remaster variants and artist lists share the song's offset
+            self.assertEqual(store.get_offset("ABBA, Someone", "Angeleyes - Remastered 2001", f)["ms"], 340)
+            store.set_offset("ABBA", "Angeleyes", -120, f)
+            self.assertEqual(store.get_offset("ABBA", "Angeleyes", f)["ms"], -120)
+            self.assertEqual(store.count_offsets(f), 1)
+            store.set_offset("ABBA", "Angeleyes", 0, f)
+            self.assertFalse(store.get_offset("ABBA", "Angeleyes", f)["found"])
+            self.assertEqual(store.get_offset("", "", f)["key"], "")
+
+    def test_offset_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = os.path.join(td, "sub", "offsets.json")
+            script = str(TOOLS / "lyricsStore.py")
+            run = lambda *a: json.loads(subprocess.run([sys.executable, script, *a], capture_output=True, text=True).stdout)
+            self.assertTrue(run("offset-set", "--artist", "Coldplay", "--title", "Yellow", "--ms", "250", "--file", f)["saved"])
+            self.assertEqual(run("offset-get", "--artist", "Coldplay", "--title", "Yellow", "--file", f)["ms"], 250)
+            self.assertEqual(run("offset-clear", "--file", f)["cleared"], 1)
 
 
 if __name__ == "__main__":

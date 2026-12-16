@@ -1,57 +1,128 @@
-# Spicy Lyrics for KDE Plasma 6
+<h1 align="center">ilovelyrics</h1>
 
-A KDE Plasma 6 taskbar widget and concert-view popup for real-time word-by-word synced lyrics, styled after [Spicy Lyrics](https://github.com/Spikerko/spicy-lyrics) and powered by [waybar-lyric](https://github.com/Nadim147c/waybar-lyric).
+<p align="center">
+  Live, word-by-word lyrics for KDE Plasma 6.<br>
+  In your taskbar, in a popup, or taking over the whole screen.
+</p>
+
+![The Word theme playing STAY: lyrics are typed into an old word processor on a CRT monitor, "can't find nobody" is flagged as a double negation, the page turns, and the typo "heh" is corrected to "hey"](docs/word.webp)
+
+Play a song in almost any player and the words light up as they are sung. **It works for 99% of songs**, with nothing to set up per song. Go full screen and pick a theme that does something more fun than scrolling.
+
+## Themes
+
+| Chalk | Brat |
+| :---: | :---: |
+| ![Chalk theme playing Earrings: hand-drawn words appear one by one](docs/chalk.webp) | ![Brat theme playing Bound 2: one word at a time on lime green](docs/brat.webp) |
+| *Earrings* by Malcolm Todd | *Bound 2* by Kanye West |
+
+| Classic | Word |
+| :---: | :---: |
+| ![Classic theme playing Until I Found You: album art next to the scrolling lyrics](docs/classic.webp) | ![Word theme playing Beautiful Girls: "thougt" gets a red squiggle and is fixed](docs/word-typo.webp) |
+| *Until I Found You* by Stephen Sanchez | *Beautiful Girls* by Sean Kingston |
+
+The clip at the top is Word playing *STAY* by The Kid LAROI and Justin Bieber.
+
+- **Word**: the song is typed into a 2003 word processor on a CRT monitor, filmed with a shaky camera. A few times per song it makes a typo, gets the red squiggle and goes back to fix it. A built-in grammar checker judges the lyrics in green: "can't find nobody" gets *Double Negation: anybody*. Grammar checking is English only and works offline.
+- **Classic**: album art, blurred backdrop and the full scrolling lyric sheet.
+- **Brat**: one lowercase word on lime green. That's it.
+- **Chalk**: hand-drawn words in pastels picked from the album cover. They act out what they mean ("fall" drops, "love" beats), and some get a little doodle.
+
+To go full screen, click the lyrics in your taskbar and press the **Cinema Mode** button in the popup. Switch themes from the top right of the full-screen window (move the mouse to show it) or in the widget's settings.
 
 ## Features
 
-- **Word-by-word karaoke sweep** at 60 FPS using `FrameAnimation` interpolation between MPRIS/lyric ticks.
-- **Kinetic word lift & album-colored glow** on the currently singing word (`Kirigami.ImageColors` + `MultiEffect`).
-- **Taskbar display (`CompactRepresentation`)**:
-  - Fixed-width borderless lyrics directly on your KDE panel (no jumping layout or bulky pill).
-  - Auto-panning single-line lyrics that keep the active word centered even on narrow panels.
-  - Breathing interlude dots during instrumental sections.
-  - Click anywhere on the lyrics to open the compact popup; middle-click to toggle play/pause.
-- **Concert view popup (`FullRepresentation`)**:
-  - Compact blurred album-art glass backdrop (`340×410`).
-  - Smooth auto-scrolling synced lyric sheet with clickable lines to seek directly (`waybar-lyric position --lyric`).
-  - Interactive seek bar and transport controls (`Previous`, `Play/Pause`, `Next`).
-- **Configurable**: Player priority (`-p`), profanity filter (`none` / `partial` / `full`), fixed taskbar width, font size, and auto-hide when idle.
-- **Offline lyrics** (*Settings → Offline Lyrics*, on by default): every song's lyrics are saved to `~/.local/share/plasma-spicy-lyrics/lyrics` (configurable) as a readable `Artist - Title.lrc` plus exact word timing in `.sync/`. Saved lyrics are loaded first, with no network, for Spotify Direct and any MPRIS player (spotifast, VLC, MPV, browsers). You can also drop your own `Artist - Title.lrc` files in that folder. **Retry Sync** skips the saved copy, fetches online again and updates it.
-- **Spotify Direct** (optional): reads playback from the Spotify Web API and prefetches lyrics for the next queued tracks. When the track plays on this machine (spotifast/spotify), the lyric clock and transport controls use the local MPRIS player, with the Web API as a fallback for remote devices.
+- **Many lyric sources at once**: LyricsPlus, Better Lyrics, LRCLIB, NetEase and Kugou are asked at the same time. The first good answer is shown right away, usually within a second, and sources are compared with each other so that a wrong version is voted out.
+- **Taskbar lyrics** that keep the current word in view, with adjustable width, font size and alignment. Click to open the popup, middle-click to play or pause.
+- **Popup** with album art, a scrolling lyric sheet, a seek bar and playback controls. Click a line to jump to it.
+- **Timing fixer** for songs whose lyrics are early or late. The fix is remembered for that song.
+- **Offline lyrics**: every song you play is saved as a readable `.lrc` file and loads without internet next time. You can drop in your own, or edit them.
+- **Works with any MPRIS player**: Spotify, VLC, mpv, browsers and more.
+- **Spotify Direct** (optional): reads playback from the Spotify Web API and fetches lyrics for upcoming songs early.
+- **Easy on the battery**: animation is capped at 60 fps (30 or the full rate of your screen are in the settings), and nothing runs while it is out of sight.
+- **Profanity filter**, player priority and hiding when nothing plays.
 
-## Requirements
+## Install
 
-- **KDE Plasma 6** (`plasmashell` 6.0+, `kpackagetool6`)
-- **Qt 6** with `QtWebSockets` and `QtQuick.Effects` (`qt6-websockets`, `qt6-declarative`)
-- **GCC + OpenSSL headers** (`gcc`, `openssl`) to compile the tiny (~27 KB, ~2 MB RSS) native C WebSocket bridge
-- **[waybar-lyric](https://github.com/Nadim147c/waybar-lyric)** installed in `$PATH` or `~/.local/bin/waybar-lyric`
-- Any MPRIS-compatible music player (`spotify`, `spotifast`, `spotify_player`, browser MPRIS, etc.)
-
-## Installation
+You need KDE Plasma 6, Qt 6 WebSockets (`qt6-websockets`), Python 3, `gcc`, `pkg-config` and the systemd headers (part of `systemd-libs` on Arch, `systemd-devel` on Fedora, `libsystemd-dev` on Debian and Ubuntu; elogind and basu work too).
 
 ```bash
-git clone https://github.com/Rishi-Bhati/plasma-spicy-lyrics.git
-cd plasma-spicy-lyrics
-chmod +x install.sh
+git clone https://github.com/Wizhill05/ilovelyrics.git
+cd ilovelyrics
 ./install.sh
 ```
 
-Then right-click your KDE Plasma panel → **Add or Manage Widgets...** → search for **Spicy Lyrics** and add it to your taskbar.
+Then right-click your panel, choose **Add or Manage Widgets…**, search for **Spicy Lyrics** (the widget's name in Plasma) and add it.
 
-*(If the widget does not appear in the widget picker immediately, run `plasmashell --replace &`.)*
-
-## Architecture
-
-- `src/lyric-bridge.c` → `package/contents/ui/tools/lyricBridge`: Native C11 WebSocket bridge (~27 KB binary, ~2 MB RAM) that streams `waybar-lyric -q -d -T -u 100ms`, deduplicates `lines` per track, handles manual retries, and probes TCP connectivity for automatic recovery after network loss.
-- `package/contents/ui/LyricBackend.qml`: Manages the local `WebSocketServer`, normalizes word/line timings, runs the 60 FPS interpolation clock, and dispatches player controls.
-- `package/contents/ui/tools/spotifyDirect.py`: Optional Spotify Web API bridge (stdlib only): playback polling, multi-provider lyric search with cleaned titles and completeness checks, queue prefetch, and transport commands.
-- `package/contents/ui/tools/lyricsStore.py`: Local lyric store (stdlib only), used as a module by `spotifyDirect.py` and as a CLI by the widget for MPRIS tracks.
-
-## Tests
+To update, run `git pull && ./install.sh` and restart Plasma:
 
 ```bash
-python3 -m unittest discover -s tests -v        # offline store tests
-python3 tests/live_spotify_direct.py [--player]  # live fetch/prefetch checks (--player toggles play/pause and restores it)
+kquitapp6 plasmashell; sleep 2; kstart plasmashell
 ```
-- `package/contents/ui/SpicyWordLine.qml`: Renders left-to-right clipped sweep fills, kinetic lift, and lazy GPU glow on the active word.
-- `package/contents/ui/CompactRepresentation.qml` & `FullRepresentation.qml`: Taskbar pill and concert view popup.
+
+## Full-screen shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Space` | Play or pause |
+| `←` / `→` | Back or forward 5 seconds |
+| `P` / `N` | Previous or next song |
+| `↑` / `↓` | Lyrics 10 ms earlier or later (`Shift`: 100 ms) |
+| Mouse wheel | Lyrics 50 ms earlier or later (`Shift`: 10 ms, `Ctrl`: 250 ms) |
+| `O` | Open the timing panel |
+| `T` | Tap when you hear a line start, to set the timing |
+| `Backspace` | Reset the song's timing (with the timing panel open) |
+| `Esc`, `Q` or `F11` | Leave full screen |
+
+## Your files
+
+Everything is in `~/.local/share/plasma-spicy-lyrics/`:
+
+- `lyrics/`: saved lyrics as `Artist - Title.lrc`. You can change this folder in the settings.
+- `offsets.json`: the timing fix for each song.
+
+If a song has the wrong lyrics, press the **retry** button (↻): it takes the lyrics from another source and replaces the saved copy. Press again for the next one. If you had edited the replaced file yourself, your version is kept as `.lrc.bak`.
+
+## Development
+
+Everything the widget runs is in `package/contents/ui/`:
+
+| File | What it does |
+| --- | --- |
+| `LyricBackend.qml` | Playback state, word timing and the lyric clock |
+| `CompactRepresentation.qml`, `FullRepresentation.qml` | Taskbar lyrics and popup |
+| `SpicyWordLine.qml` | The word-by-word sweep and glow |
+| `SyncPanel.qml` | Timing panel |
+| `CinemaWindow.qml` | Full-screen window, shortcuts and the list of themes |
+| `ClassicCinemaTheme.qml`, `MinimalCinemaTheme.qml` | Classic and Brat |
+| `ChalkCinemaTheme.qml`, `ChalkEngine.js`, `ChalkDoodles.js` | Chalk: letters, poses and doodles |
+| `WordCinemaTheme.qml`, `WordEngine.js`, `WordGrammar.js` | Word: the screen, the typing and the grammar rules |
+| `tools/lyricsFetch.py` | Finds lyrics: asks all sources, compares them and picks one |
+| `tools/lyricsStore.py` | Saved lyrics and timing fixes |
+| `tools/spotifyDirect.py` | Spotify Direct |
+
+`src/lyric-bridge.c` is a small native program that follows your music players over D-Bus (MPRIS) and passes Play, Pause and seek on to them. It and the Python tools talk to the widget over a local WebSocket.
+
+**Adding a theme:** write a QML item with the same properties and signals as `MinimalCinemaTheme.qml`, then add it to `themes` in `CinemaWindow.qml` and to the list in `configGeneral.qml`.
+
+**Editing a shader:** rebuild its compiled copy from `package/contents/ui/shaders/`:
+
+```bash
+/usr/lib/qt6/bin/qsb --glsl "100 es,120,150,300 es" --hlsl 50 --msl 12 -o crt.frag.qsb crt.frag
+```
+
+**Word's fonts, word list and icons** are generated by `scripts/make_word_assets.py`.
+
+**Tests** (run `./install.sh` first; the pretend players need `python-dbus` and `python-gobject`):
+
+```bash
+python3 -m unittest discover -s tests
+/usr/lib/qt6/bin/qmltestrunner -platform offscreen -input tests/tst_word.qml
+python3 tests/live_fetch.py    # asks the real lyric sources
+```
+
+## License
+
+[GPL-3.0](LICENSE). Made by [Wizhill05](https://github.com/Wizhill05); early versions by [Rishi-Bhati](https://github.com/Rishi-Bhati/plasma-spicy-lyrics).
+
+Also used: glyphs from the Liberation fonts (SIL OFL 1.1) and the SCOWL word list (notice in `WordList.js`). Asking several lyric sources at once was inspired by [LyricBar](https://github.com/Wizhill05/LyricBar).

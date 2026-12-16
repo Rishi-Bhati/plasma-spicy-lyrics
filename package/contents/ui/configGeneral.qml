@@ -12,6 +12,9 @@ KCM.SimpleKCM {
     property string cfg_profanityFilter
     property alias cfg_panelWidth: panelWidthSpin.value
     property alias cfg_panelFontSize: panelFontSizeSpin.value
+    property string cfg_panelTextAlign
+    property string cfg_cinemaTheme
+    property int cfg_maxFps
     property alias cfg_hideWhenIdle: hideWhenIdleCheck.checked
     property alias cfg_lyricOffsetMs: lyricOffsetSpin.value
     property alias cfg_spotifyEnabled: spotifyEnabledCheck.checked
@@ -26,6 +29,7 @@ KCM.SimpleKCM {
     property string lyricsStoreInfo: ""
     property string lyricsResolvedDir: ""
     property int statsSeq: 0
+    property int savedOffsetCount: 0
 
     property string spotifyAuthState: ""
     property bool spotifyAuthBusy: false
@@ -91,9 +95,17 @@ KCM.SimpleKCM {
                 }
                 root.lyricsResolvedDir = String(res.dir || "");
                 root.lyricsStoreInfo = i18np("%1 saved track", "%1 saved tracks", Number(res.count || 0));
+                root.savedOffsetCount = Number(res.offsets || 0);
             } catch (e) {
                 root.lyricsStoreInfo = "";
             }
+        }
+    }
+
+    RunCommand {
+        id: offsetClearRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout, stderr) {
+            root.refreshLyricsStats();
         }
     }
 
@@ -169,24 +181,109 @@ KCM.SimpleKCM {
             to: 24
         }
 
+        ComboBox {
+            id: panelTextAlignCombo
+            Kirigami.FormData.label: i18n("Taskbar text alignment:")
+            model: [
+                { text: i18n("Left"), value: "left" },
+                { text: i18n("Center"), value: "center" },
+                { text: i18n("Right"), value: "right" }
+            ]
+            textRole: "text"
+            valueRole: "value"
+            currentIndex: {
+                const idx = model.findIndex(item => item.value === root.cfg_panelTextAlign);
+                return idx >= 0 ? idx : 1;
+            }
+            onActivated: root.cfg_panelTextAlign = currentValue
+        }
+
         SpinBox {
             id: lyricOffsetSpin
-            Kirigami.FormData.label: i18n("Lyrics timing offset (ms):")
-            from: -1000
-            to: 1000
-            stepSize: 20
+            Kirigami.FormData.label: i18n("Default timing offset (ms):")
+            from: -10000
+            to: 10000
+            stepSize: 10
+            editable: true
+            textFromValue: function(value) {
+                return (value > 0 ? "+" : "") + value;
+            }
+            valueFromText: function(text) {
+                const v = parseInt(String(text).replace(/[^0-9+\-−]/g, "").replace("−", "-"), 10);
+                return isNaN(v) ? 0 : v;
+            }
         }
 
         Label {
-            text: i18n("Positive values show lyrics earlier, negative values later.")
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 24
+            wrapMode: Text.WordWrap
+            text: i18n("Applies to every song. Positive shows lyrics earlier, negative later. For a single song, use the stopwatch button in the popup or the “Timing” button in full screen (or scroll the mouse wheel there): it shows the lyrics flowing live so you can line them up, and remembers the fix for that song.")
             font: Kirigami.Theme.smallFont
             opacity: 0.7
+        }
+
+        RowLayout {
+            Label {
+                text: i18np("%1 song has its own timing", "%1 songs have their own timing", root.savedOffsetCount)
+                opacity: 0.8
+            }
+            Button {
+                text: i18n("Forget all")
+                icon.name: "edit-clear-history"
+                enabled: root.savedOffsetCount > 0
+                onClicked: offsetClearRunner.run("python3 " + root.shellQuote(root.storeScriptPath) + " offset-clear # " + Date.now())
+            }
+        }
+
+        ComboBox {
+            Kirigami.FormData.label: i18n("Animation:")
+            model: [
+                { text: i18n("30 fps (saves the most power)"), value: 30 },
+                { text: i18n("60 fps"), value: 60 },
+                { text: i18n("Every frame of the screen"), value: 0 }
+            ]
+            textRole: "text"
+            valueRole: "value"
+            currentIndex: {
+                const idx = model.findIndex(item => item.value === root.cfg_maxFps);
+                return idx >= 0 ? idx : 1;
+            }
+            onActivated: root.cfg_maxFps = currentValue
         }
 
         CheckBox {
             id: hideWhenIdleCheck
             Kirigami.FormData.label: i18n("Behavior:")
             text: i18n("Hide taskbar widget when no player is active")
+        }
+
+        Kirigami.Separator {
+            Kirigami.FormData.isSection: true
+            Kirigami.FormData.label: i18n("Full-Screen (Cinema) Theme")
+        }
+
+        ComboBox {
+            id: cinemaThemeCombo
+            Kirigami.FormData.label: i18n("Theme:")
+            model: [
+                { text: i18n("Classic (album art + full lyrics)"), value: "classic" },
+                { text: i18n("Brat — minimal (current word only)"), value: "minimal" },
+                { text: i18n("Chalk — hand-drawn (words act out the song)"), value: "chalk" },
+                { text: i18n("Word — typed on an old CRT (typos and grammar check)"), value: "word" }
+            ]
+            textRole: "text"
+            valueRole: "value"
+            currentIndex: {
+                const idx = model.findIndex(item => item.value === root.cfg_cinemaTheme);
+                return idx >= 0 ? idx : 0;
+            }
+            onActivated: root.cfg_cinemaTheme = currentValue
+        }
+
+        Label {
+            text: i18n("Themes only change the full-screen window. Brat shows just the current word, centered on lime green in lowercase Calibri with no punctuation, with Previous/Next below it (shown while you move the mouse). Chalk hand-letters the words in pastel chalk on black, in 1-3 colors matched to the album cover, and bends each one into an expression on its beat. Word types the song into a 2003 word processor on a bulging CRT monitor, misspelling and correcting long held words, with red and green underlines for spelling and grammar. You can also switch themes from the full-screen window itself (top-right, when you move the mouse).")
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
         }
 
         Kirigami.Separator {
@@ -240,7 +337,7 @@ KCM.SimpleKCM {
             opacity: 0.75
             text: {
                 const info = root.lyricsStoreInfo !== "" ? root.lyricsStoreInfo + " — " : "";
-                return info + i18n("Lyrics are saved as \"Artist - Title.lrc\" (plus exact word timing in .sync/) and are loaded from here first, even with no internet. Retry Sync refetches online and updates the saved copy.");
+                return info + i18n("Lyrics are saved as \"Artist - Title.lrc\" (plus exact word timing in .sync/) and are loaded from here first, even with no internet. If a song shows the wrong lyrics, the retry button fetches them from another source and updates the saved copy. You can edit the .lrc files; if one is replaced, your version is kept as .lrc.bak.");
             }
         }
 
