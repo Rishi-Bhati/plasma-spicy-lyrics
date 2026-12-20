@@ -15,6 +15,12 @@ Item {
     property bool inInterlude: false
     property bool autoFollow: true
 
+    // Inline guitar chords (owned by CinemaWindow; aligned once per song/version/transpose).
+    property bool chordsEnabled: false
+    property var chordsByLine: []
+    property real chordsScale: 1.0
+    readonly property int chordFontSize: Math.round(Math.max(12, Math.min(38, root.lyricFontSize * 0.44)) * root.chordsScale)
+
     // Lyric text size, 1.0 = default. Owned by the window (saved in the widget settings).
     property real fontScale: 1.0
     property real minFontScale: 0.6
@@ -210,6 +216,13 @@ Item {
                 GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.06) }
             }
         }
+    }
+
+    FontMetrics {
+        id: chordMeasure
+        font.family: root.uiFont
+        font.pixelSize: root.chordFontSize
+        font.weight: Font.Bold
     }
 
     // Main split stage: cover + track info on the left, lyrics on the right
@@ -595,12 +608,125 @@ Item {
                         readonly property bool hasTrans: hasWords && root.backend.showTranslation !== false && !!(line.roman || line.translation)
                         readonly property string transText: line.roman || line.translation || ""
                         readonly property bool opposite: !!line.opposite
+                        // Inline guitar chords mapped to this lyric line (or standalone Intro/Outro progression)
+                        readonly property var chordEntry: (root.chordsEnabled && root.chordsByLine && index >= 0 && index < root.chordsByLine.length)
+                            ? root.chordsByLine[index] : null
+                        readonly property bool hasInlineChords: Boolean(hasWords && chordEntry !== null
+                            && chordEntry.kind === "lyric" && chordEntry.chords && chordEntry.chords.length > 0)
+                        readonly property bool hasStandChords: Boolean(!hasWords && chordEntry !== null
+                            && chordEntry.kind === "chords" && chordEntry.chords && chordEntry.chords.length > 0)
+                        readonly property bool hasLeadChords: Boolean(hasWords && chordEntry !== null
+                            && chordEntry.leadChords && chordEntry.leadChords.length > 0)
+                        readonly property bool hasTailChords: Boolean(hasWords && chordEntry !== null
+                            && chordEntry.tailChords && chordEntry.tailChords.length > 0)
+                        readonly property string chordSection: (root.chordsEnabled && chordEntry && chordEntry.section)
+                            ? String(chordEntry.section) : ""
+                        readonly property real chordLaneH: hasInlineChords ? Math.round(root.chordFontSize * 1.42) : 0
+                        readonly property real sectionTopH: (chordSection !== "" && hasWords) ? Math.round(root.chordFontSize * 1.05) : 0
+                        readonly property real leadStripH: hasLeadChords ? Math.round(root.chordFontSize * 1.85) : 0
+                        readonly property real standStripH: hasStandChords ? Math.round(root.chordFontSize * 2.4) : 0
+                        readonly property real tailStripH: hasTailChords ? Math.round(root.chordFontSize * 1.9) : 0
                         // In a duet both sides keep clear of the other: lines use 85% of the width
                         readonly property real textWidth: (parent ? cinemaLyricsList.width : 0) * (root.hasDuet ? 0.85 : 1) - 12
-                        readonly property real bodyHeight: (hasWords ? cinemaLineContent.contentHeight : 0)
+                        readonly property real topChordPad: sectionTopH + leadStripH
+                        readonly property real bodyHeight: topChordPad
+                            + (hasWords ? cinemaLineContent.contentHeight : standStripH)
                             + (hasBg ? bgLine.contentHeight + Math.round(root.lyricFontSize * 0.08) : 0)
                             + (hasTrans ? transLine.implicitHeight + Math.round(root.lyricFontSize * 0.08) : 0)
+                            + tailStripH
                             + gapDots.height
+
+                        readonly property var placedChords: {
+                            const _ver = cinemaLineContent.layoutVersion;
+                            const _fs = root.chordFontSize;
+                            const _w = cinemaLineContent.width;
+                            if (!hasInlineChords || !chordEntry) {
+                                return [];
+                            }
+                            const toks = line.tokens || [];
+                            const nTok = toks.length;
+                            if (nTok === 0) {
+                                return [];
+                            }
+                            const rtl = cinemaLineContent.rightToLeft;
+                            const chs = chordEntry.chords;
+                            const raw = [];
+                            for (let i = 0; i < chs.length; i++) {
+                                const ch = chs[i];
+                                let tokIdx = 0;
+                                let frac = 0;
+                                if (ch.wordCount && ch.wordCount === nTok) {
+                                    tokIdx = Math.max(0, Math.min(nTok - 1, ch.wordIdx));
+                                    frac = Math.max(0, Math.min(0.85, Number(ch.wordFrac) || 0));
+                                } else if (nTok > 1) {
+                                    const pos = (ch.ratio !== undefined ? Number(ch.ratio) : Number(ch.wordRatio || 0)) * (nTok - 1);
+                                    tokIdx = Math.max(0, Math.min(nTok - 1, Math.round(pos)));
+                                }
+                                const rect = cinemaLineContent.tokenRect(tokIdx);
+                                if (!rect) {
+                                    continue;
+                                }
+                                const w = Math.max(chordMeasure.advanceWidth(ch.name) + 8, Math.round(root.chordFontSize * 0.95));
+                                const x = rtl
+                                    ? (rect.x + rect.width - w - Math.max(0, rect.width - w) * frac)
+                                    : (rect.x + Math.max(0, rect.width - w * 0.5) * frac);
+                                raw.push({
+                                    name: ch.name,
+                                    x: x,
+                                    y: Math.round(rect.y - chordLaneH + 2),
+                                    w: w,
+                                    tokIdx: tokIdx,
+                                    startNs: Number(toks[tokIdx].startNs || 0),
+                                    endNs: 1e18,
+                                    rowKey: Math.round(rect.y)
+                                });
+                            }
+                            // Prevent adjacent chords on the same wrapped row from overlapping.
+                            const rows = {};
+                            for (let i = 0; i < raw.length; i++) {
+                                const k = raw[i].rowKey;
+                                if (!rows[k]) rows[k] = [];
+                                rows[k].push(raw[i]);
+                            }
+                            const gap = Math.max(6, Math.round(root.chordFontSize * 0.32));
+                            const out = [];
+                            const keys = Object.keys(rows);
+                            for (let r = 0; r < keys.length; r++) {
+                                const arr = rows[keys[r]];
+                                if (rtl) {
+                                    arr.sort(function(a, b) { return b.x - a.x; });
+                                    let limit = 1e9;
+                                    for (let j = 0; j < arr.length; j++) {
+                                        if (arr[j].x + arr[j].w > limit) {
+                                            arr[j].x = limit - arr[j].w;
+                                        }
+                                        limit = arr[j].x - gap;
+                                        out.push(arr[j]);
+                                    }
+                                } else {
+                                    arr.sort(function(a, b) { return a.x - b.x; });
+                                    let cursor = -1e9;
+                                    for (let j = 0; j < arr.length; j++) {
+                                        if (arr[j].x < cursor) {
+                                            arr[j].x = cursor;
+                                        }
+                                        cursor = arr[j].x + arr[j].w + gap;
+                                        out.push(arr[j]);
+                                    }
+                                }
+                            }
+                            out.sort(function(a, b) {
+                                return a.tokIdx !== b.tokIdx ? a.tokIdx - b.tokIdx : a.x - b.x;
+                            });
+                            for (let i = 0; i < out.length; i++) {
+                                if (i + 1 < out.length) {
+                                    out[i].endNs = out[i + 1].startNs;
+                                } else {
+                                    out[i].endNs = Number(line.nextTimeNs || 1e18);
+                                }
+                            }
+                            return out;
+                        }
 
                         // Spicy Lyrics look: the sung line is crisp and bright; the others fade and
                         // blur with distance, and come into focus under the mouse or while browsing.
@@ -667,13 +793,112 @@ Item {
                                 autoPaddingEnabled: true
                             }
 
+                            // Section tag when a new chord section starts (e.g. Verse, Chorus, Bridge)
+                            Text {
+                                visible: cinemaLineDelegate.hasWords && cinemaLineDelegate.chordSection !== ""
+                                x: cinemaLineContent.x
+                                y: 0
+                                width: cinemaLineDelegate.textWidth
+                                horizontalAlignment: cinemaLineDelegate.opposite ? Text.AlignRight : Text.AlignLeft
+                                text: cinemaLineDelegate.chordSection.toUpperCase()
+                                color: Qt.rgba(0.56, 0.79, 0.90, 0.82)
+                                font.family: root.uiFont
+                                font.pixelSize: Math.max(10, Math.round(root.chordFontSize * 0.62))
+                                font.weight: Font.Bold
+                                font.letterSpacing: 1.4
+                            }
+
+                            // Lead-in standalone chord progression when no empty line preceded this lyric
+                            Row {
+                                visible: cinemaLineDelegate.hasLeadChords
+                                x: cinemaLineContent.x
+                                y: cinemaLineDelegate.sectionTopH
+                                spacing: Math.max(8, Math.round(root.chordFontSize * 0.45))
+
+                                Repeater {
+                                    model: cinemaLineDelegate.hasLeadChords ? cinemaLineDelegate.chordEntry.leadChords : []
+                                    delegate: Rectangle {
+                                        required property string modelData
+                                        height: Math.round(root.chordFontSize * 1.45)
+                                        width: leadChTxt.implicitWidth + Math.round(root.chordFontSize * 0.7)
+                                        radius: 6
+                                        color: Qt.rgba(1, 0.82, 0.4, 0.14)
+                                        border.width: 1
+                                        border.color: Qt.rgba(1, 0.82, 0.4, 0.35)
+                                        Text {
+                                            id: leadChTxt
+                                            anchors.centerIn: parent
+                                            text: modelData
+                                            color: "#ffd166"
+                                            font.family: root.uiFont
+                                            font.pixelSize: root.chordFontSize
+                                            font.weight: Font.Bold
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Standalone chord progression (Intro / Interlude / Outro) on an empty lyric line
+                            Row {
+                                visible: cinemaLineDelegate.hasStandChords
+                                x: cinemaLineDelegate.opposite ? parent.width - width : 0
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: Math.max(10, Math.round(root.chordFontSize * 0.5))
+
+                                Text {
+                                    visible: cinemaLineDelegate.chordSection !== ""
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: cinemaLineDelegate.chordSection.toUpperCase()
+                                    color: Qt.rgba(0.56, 0.79, 0.90, 0.85)
+                                    font.family: root.uiFont
+                                    font.pixelSize: Math.max(11, Math.round(root.chordFontSize * 0.65))
+                                    font.weight: Font.Bold
+                                    font.letterSpacing: 1.4
+                                }
+
+                                Repeater {
+                                    model: cinemaLineDelegate.hasStandChords ? cinemaLineDelegate.chordEntry.chords : []
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        required property int index
+                                        readonly property double durNs: Math.max(1, cinemaLineDelegate.line.nextTimeNs - cinemaLineDelegate.line.timeNs)
+                                        readonly property int total: cinemaLineDelegate.hasStandChords ? cinemaLineDelegate.chordEntry.chords.length : 1
+                                        readonly property double startNs: cinemaLineDelegate.line.timeNs + durNs * (index / total)
+                                        readonly property double endNs: cinemaLineDelegate.line.timeNs + durNs * ((index + 1) / total)
+                                        readonly property bool active: cinemaLineDelegate.isActive
+                                            && root.backend.displayPosNs >= startNs
+                                            && root.backend.displayPosNs < endNs
+
+                                        height: Math.round(root.chordFontSize * 1.65)
+                                        width: standChTxt.implicitWidth + Math.round(root.chordFontSize * 0.9)
+                                        radius: 8
+                                        color: active ? Qt.rgba(1, 0.82, 0.4, 0.30) : Qt.rgba(1, 0.82, 0.4, 0.12)
+                                        border.width: 1
+                                        border.color: active ? "#ffd166" : Qt.rgba(1, 0.82, 0.4, 0.35)
+                                        Behavior on color { ColorAnimation { duration: 180 } }
+
+                                        Text {
+                                            id: standChTxt
+                                            anchors.centerIn: parent
+                                            text: modelData.name
+                                            color: active ? "#fff3cf" : "#ffd166"
+                                            font.family: root.uiFont
+                                            font.pixelSize: root.chordFontSize
+                                            font.weight: Font.Bold
+                                        }
+                                    }
+                                }
+                            }
+
                             SpicyWordLine {
                                 id: cinemaLineContent
                                 visible: cinemaLineDelegate.hasWords
                                 x: cinemaLineDelegate.opposite ? parent.width - width : 0
+                                y: cinemaLineDelegate.topChordPad
                                 width: cinemaLineDelegate.textWidth
                                 maxWidth: cinemaLineDelegate.textWidth
                                 alignRight: cinemaLineDelegate.opposite
+                                rowTopPad: cinemaLineDelegate.chordLaneH
                                 tokens: cinemaLineDelegate.line.tokens
                                 displayPosNs: root.backend.displayPosNs
                                 lineActive: cinemaLineDelegate.isActive
@@ -698,12 +923,62 @@ Item {
                                 glowRadius: Math.round(root.lyricFontSize * 0.22)
                             }
 
+                            // Inline chords floated above the exact word positions on each wrapped row
+                            Item {
+                                id: inlineChordsLayer
+                                visible: cinemaLineDelegate.hasInlineChords
+                                x: cinemaLineContent.x
+                                y: cinemaLineContent.y
+                                width: cinemaLineContent.width
+                                height: cinemaLineContent.height
+                                z: 2
+
+                                Repeater {
+                                    model: cinemaLineDelegate.placedChords
+                                    delegate: Item {
+                                        id: inlineChordItem
+                                        required property var modelData
+                                        readonly property bool isCurrent: cinemaLineDelegate.isActive
+                                            && root.backend.displayPosNs >= modelData.startNs - 60000000
+                                            && root.backend.displayPosNs < modelData.endNs - 60000000
+                                        readonly property bool isPassed: cinemaLineDelegate.isPast
+                                            || (cinemaLineDelegate.isActive && root.backend.displayPosNs >= modelData.endNs - 60000000)
+
+                                        x: modelData.x
+                                        y: modelData.y
+                                        width: modelData.w
+                                        height: Math.round(root.chordFontSize * 1.28)
+
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            radius: 5
+                                            color: inlineChordItem.isCurrent ? Qt.rgba(1, 0.82, 0.4, 0.24) : "transparent"
+                                            border.width: inlineChordItem.isCurrent ? 1 : 0
+                                            border.color: Qt.rgba(1, 0.82, 0.4, 0.55)
+                                            Behavior on color { ColorAnimation { duration: 160 } }
+                                        }
+
+                                        Text {
+                                            anchors.centerIn: parent
+                                            text: inlineChordItem.modelData.name
+                                            textFormat: Text.PlainText
+                                            color: inlineChordItem.isCurrent ? "#fff3c4"
+                                                : (inlineChordItem.isPassed ? Qt.rgba(1, 0.82, 0.4, 0.58) : "#ffd166")
+                                            font.family: root.uiFont
+                                            font.pixelSize: root.chordFontSize
+                                            font.weight: Font.Bold
+                                            Behavior on color { ColorAnimation { duration: 160 } }
+                                        }
+                                    }
+                                }
+                            }
+
                             // Background vocals: smaller and softer, lit word by word like the line
                             SpicyWordLine {
                                 id: bgLine
                                 visible: cinemaLineDelegate.hasBg
                                 x: cinemaLineContent.x
-                                y: cinemaLineContent.contentHeight + Math.round(root.lyricFontSize * 0.08)
+                                y: cinemaLineContent.y + cinemaLineContent.contentHeight + Math.round(root.lyricFontSize * 0.08)
                                 width: cinemaLineDelegate.textWidth
                                 maxWidth: cinemaLineDelegate.textWidth
                                 alignRight: cinemaLineDelegate.opposite
@@ -734,7 +1009,7 @@ Item {
                                 id: transLine
                                 visible: cinemaLineDelegate.hasTrans
                                 x: cinemaLineContent.x
-                                y: cinemaLineContent.contentHeight
+                                y: cinemaLineContent.y + cinemaLineContent.contentHeight
                                     + (cinemaLineDelegate.hasBg
                                         ? bgLine.contentHeight + Math.round(root.lyricFontSize * 0.16)
                                         : Math.round(root.lyricFontSize * 0.08))
@@ -747,6 +1022,48 @@ Item {
                                 font.pixelSize: Math.round(root.lyricFontSize * 0.5)
                                 font.weight: Font.Medium
                                 font.italic: true
+                            }
+
+                            // Trailing standalone chord progression (e.g. Outro after last lyric line)
+                            Row {
+                                visible: cinemaLineDelegate.hasTailChords
+                                x: cinemaLineContent.x
+                                y: cinemaLineDelegate.bodyHeight - gapDots.height - cinemaLineDelegate.tailStripH + Math.round(root.chordFontSize * 0.35)
+                                spacing: Math.max(8, Math.round(root.chordFontSize * 0.45))
+
+                                Text {
+                                    visible: !!(cinemaLineDelegate.chordEntry && cinemaLineDelegate.chordEntry.tailSection)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: (cinemaLineDelegate.chordEntry && cinemaLineDelegate.chordEntry.tailSection)
+                                        ? String(cinemaLineDelegate.chordEntry.tailSection).toUpperCase() : ""
+                                    color: Qt.rgba(0.56, 0.79, 0.90, 0.82)
+                                    font.family: root.uiFont
+                                    font.pixelSize: Math.max(10, Math.round(root.chordFontSize * 0.62))
+                                    font.weight: Font.Bold
+                                    font.letterSpacing: 1.4
+                                }
+
+                                Repeater {
+                                    model: cinemaLineDelegate.hasTailChords ? cinemaLineDelegate.chordEntry.tailChords : []
+                                    delegate: Rectangle {
+                                        required property string modelData
+                                        height: Math.round(root.chordFontSize * 1.45)
+                                        width: tailChTxt.implicitWidth + Math.round(root.chordFontSize * 0.7)
+                                        radius: 6
+                                        color: Qt.rgba(1, 0.82, 0.4, 0.14)
+                                        border.width: 1
+                                        border.color: Qt.rgba(1, 0.82, 0.4, 0.35)
+                                        Text {
+                                            id: tailChTxt
+                                            anchors.centerIn: parent
+                                            text: modelData
+                                            color: "#ffd166"
+                                            font.family: root.uiFont
+                                            font.pixelSize: root.chordFontSize
+                                            font.weight: Font.Bold
+                                        }
+                                    }
+                                }
                             }
 
                             // Interlude dots: open up while the music plays on, fill one by one

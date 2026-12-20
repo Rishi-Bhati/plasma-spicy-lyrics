@@ -33,6 +33,10 @@
       <label>Lyric text size in the Classic full-screen theme (1.0 = default)</label>
       <default>1.0</default>
     </entry>
+    <entry name="chordsZoom" type="Double">
+      <label>Guitar chord text magnification (1.0 = default)</label>
+      <default>1.0</default>
+    </entry>
     <entry name="karaokePython" type="String">
       <label>Python that has torch and demucs, for karaoke on the GPU (empty = python3)</label>
       <default></default>

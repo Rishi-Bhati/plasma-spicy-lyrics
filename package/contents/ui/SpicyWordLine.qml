@@ -26,6 +26,10 @@ Item {
     property bool singleLine: false
     // Wrapped lines: rows flush right instead of left (the second singer of a duet)
     property bool alignRight: false
+    // Extra space reserved above each wrapped row (e.g. for inline guitar chords).
+    property real rowTopPad: 0
+    // Incremented whenever word layout geometry changes so overlays can re-align.
+    property int layoutVersion: 0
     property real maxWidth: 380
     property bool enableGlow: true
     // Have the textures ready while the line is still idle, so activating it costs nothing
@@ -184,6 +188,7 @@ Item {
         const maxW = Math.max(1, maxWidth);
         const spaceW = fm.advanceWidth(" ");
         const h = fm.height;
+        const rowH = h + root.rowTopPad;
         const groups = [];
         const srcGroups = wordGroups;
         for (let g = 0; g < srcGroups.length; g++) {
@@ -229,13 +234,13 @@ Item {
             for (let k = 0; k < rw.items.length; k++) {
                 const it = rw.items[k];
                 const x = rightToLeft ? (alignRight ? rw.ink - it.x - it.w : maxW - it.x - it.w) : shift + it.x;
-                pos[it.g] = { x: x, y: r * h };
+                pos[it.g] = { x: x, y: r * rowH + root.rowTopPad };
             }
         }
         if (rightToLeft) {
             left = alignRight ? 0 : maxW - widest;
         }
-        return { pos: pos, width: widest, height: rows.length * h, left: rows.length > 0 ? left : 0 };
+        return { pos: pos, width: widest, height: rows.length * rowH, left: rows.length > 0 ? left : 0 };
     }
 
     // Word delegates by token index (they live in nested Rows, so no single Repeater has them all)
@@ -248,6 +253,17 @@ Item {
             out.push(item ? item.mapToItem(root, item.width * 0.5, 0).x : 0);
         }
         root.wordCenters = out;
+        root.layoutVersion += 1;
+    }
+
+    // Geometry of a token in this item's coordinate space, or null if unavailable.
+    function tokenRect(i) {
+        const item = wordItems[i];
+        if (!item) {
+            return null;
+        }
+        const p = item.mapToItem(root, 0, 0);
+        return { x: p.x, y: p.y, width: item.width, height: item.height };
     }
 
     // Index of the token under a point in this item's coordinates, or -1.

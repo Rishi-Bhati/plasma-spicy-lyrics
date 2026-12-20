@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Window
 import org.kde.kirigami as Kirigami
+import "ChordsAlign.js" as ChordsAlign
 
 // Full-screen ("Cinema") shell. Owns the window, keyboard controls, the
 // idle-controls fade and the top-right controls (theme picker, retry, exit —
@@ -20,6 +21,20 @@ Window {
     readonly property real minFontScale: 0.6
     readonly property real maxFontScale: 2.0
     signal fontScaleChangeRequested(real scale)
+
+    // Guitar chord magnification (persisted by main.qml); applies to inline chords and side sheet.
+    property real chordsZoom: 1.0
+    readonly property real minChordsZoom: 0.7
+    readonly property real maxChordsZoom: 2.2
+    signal chordsZoomChangeRequested(real zoom)
+
+    function setChordsZoom(zoom) {
+        wakeControls();
+        const z = Math.round(Math.max(minChordsZoom, Math.min(maxChordsZoom, zoom)) * 20) / 20;
+        if (Math.abs(z - chordsZoom) > 0.001) {
+            chordsZoomChangeRequested(z);
+        }
+    }
 
     function setFontScale(scale) {
         wakeControls();
@@ -44,16 +59,40 @@ Window {
     property bool syncOpen: false
     property bool syncPinned: false
 
-    // Guitar chords side panel visibility (owned by CinemaWindow; data lives in backend).
-    property bool chordsPanelOpen: false
+    // Guitar chords display state (owned by CinemaWindow; fetched/cached in backend).
+    // In Classic theme, chords render inline above the synced lyrics by default;
+    // the side sheet can be toggled on separately (and opens automatically on other themes).
+    property bool chordsEnabled: false
+    property bool chordsSheetOpen: false
+    property bool chordsAutoFollow: true
+    readonly property bool showChordsSidePanel: chordsEnabled && (chordsSheetOpen || activeTheme.value !== "classic")
+    readonly property bool showChordsToolbar: chordsEnabled && !showChordsSidePanel
 
-    function toggleChordsPanel() {
+    function toggleChords() {
         wakeControls();
-        chordsPanelOpen = !chordsPanelOpen;
-        if (chordsPanelOpen && win.backend && typeof win.backend.fetchChordsForCurrent === "function") {
-            if (typeof win.backend.hasChordsForCurrent !== "function" || !win.backend.hasChordsForCurrent()) {
-                win.backend.fetchChordsForCurrent(false);
+        chordsEnabled = !chordsEnabled;
+        if (chordsEnabled) {
+            chordsAutoFollow = true;
+            if (win.backend && typeof win.backend.fetchChordsForCurrent === "function") {
+                if (typeof win.backend.hasChordsForCurrent !== "function" || !win.backend.hasChordsForCurrent()) {
+                    win.backend.fetchChordsForCurrent(false);
+                }
             }
+        } else {
+            chordsSheetOpen = false;
+        }
+    }
+
+    function toggleChordsSheet() {
+        wakeControls();
+        if (!chordsEnabled) {
+            toggleChords();
+            chordsSheetOpen = true;
+            return;
+        }
+        chordsSheetOpen = !chordsSheetOpen;
+        if (chordsSheetOpen) {
+            chordsAutoFollow = true;
         }
     }
 
@@ -72,14 +111,6 @@ Window {
     readonly property int _chordsVersionIndexSafe: (win.backend && win.backend.chordsVersionIndex !== undefined)
         ? Number(win.backend.chordsVersionIndex) : -1
 
-    function _normLyricForMatch(s) {
-        return String(s || "")
-            .replace(/\[[^\[\]]*\]/g, " ")
-            .toLowerCase()
-            .replace(/[^a-z0-9\u00c0-\u1fff\u3040-\uffff]+/g, " ")
-            .trim();
-    }
-
     function _escapeHtml(s) {
         return String(s || "")
             .replace(/&/g, "&amp;")
@@ -87,60 +118,71 @@ Window {
             .replace(/>/g, "&gt;");
     }
 
-    // Recomputes only on activeLineIndex or chord text changes (zero per-frame work).
-    readonly property int activeChordLineIndex: {
-        if (!chordsPanelOpen || _chordsDisplayText === "" || !win.backend || !win.backend.lines) {
+    function _formatSheetLineHtml(rawLine) {
+        return _escapeHtml(rawLine).replace(/\[([^\[\]]{1,24})\]/g, function(full, tok) {
+            if (ChordsAlign.isChordToken(tok)) {
+                return "<span style='color:#ffd166;font-weight:700;'>" + tok + "</span>";
+            }
+            return full;
+        });
+    }
+
+    // Recomputes only when chords text or synced lyric lines change (zero per-frame work).
+    readonly property var chordsAligned: {
+        if (!chordsEnabled || _chordsDisplayText === "" || !win.backend || !win.backend.lines) {
+            return { sheetLines: [], byLyricIndex: [], lyricToSheet: [], sheetToLyric: [] };
+        }
+        return ChordsAlign.align(win.backend.lines, _chordsDisplayText);
+    }
+    readonly property var chordsByLine: chordsAligned.byLyricIndex
+    readonly property var chordSheetLines: chordsAligned.sheetLines
+
+    // O(1) lookup for the active sheet row; walks back to nearest matched row on unmatched lines.
+    readonly property int activeChordSheetIndex: {
+        if (!chordsEnabled || !win.backend || !chordsAligned || !chordsAligned.lyricToSheet) {
             return -1;
         }
+        const map = chordsAligned.lyricToSheet;
         const idx = Number(win.backend.activeLineIndex);
-        if (idx < 0 || idx >= win.backend.lines.length) {
+        if (idx < 0 || map.length === 0) {
             return -1;
         }
-        const cur = _normLyricForMatch(win.backend.lines[idx] ? win.backend.lines[idx].text : "");
-        if (cur.length < 8) {
-            return -1;
+        const clamped = Math.min(idx, map.length - 1);
+        if (map[clamped] >= 0) {
+            return map[clamped];
         }
-        const rawLines = _chordsDisplayText.split("\n");
-        for (let i = 0; i < rawLines.length; i++) {
-            const stripped = _normLyricForMatch(rawLines[i]);
-            if (stripped.length >= 8 && (stripped.indexOf(cur) >= 0 || cur.indexOf(stripped) >= 0)) {
-                return i;
+        for (let i = clamped - 1; i >= 0; i--) {
+            if (map[i] >= 0) {
+                return map[i];
             }
         }
         return -1;
     }
 
-    readonly property string formattedChordsHtml: {
-        if (!chordsPanelOpen || _chordsDisplayText === "") {
-            return "";
+    onActiveChordSheetIndexChanged: {
+        if (win.chordsAutoFollow && win.showChordsSidePanel && win.activeChordSheetIndex >= 0) {
+            chordsListView.currentIndex = win.activeChordSheetIndex;
         }
-        const rawLines = _chordsDisplayText.split("\n");
-        const hi = activeChordLineIndex;
-        const sectionRe = /^\s*\[[^\[\]]+\]\s*$/;
-        const out = [];
-        for (let i = 0; i < rawLines.length; i++) {
-            const line = rawLines[i];
-            if (sectionRe.test(line)) {
-                out.push("<span style='color:#8ecae6;font-weight:700;'>" + _escapeHtml(line.trim()) + "</span>");
-            } else {
-                const escaped = _escapeHtml(line).replace(/\[([^\[\]]{1,24})\]/g,
-                    "<span style='color:#ffd166;font-weight:700;'>[$1]</span>");
-                if (i === hi) {
-                    out.push("<span style='background-color:rgba(255,209,102,0.22);color:#ffffff;'>" + escaped + "</span>");
-                } else {
-                    out.push(escaped);
+    }
+
+    onShowChordsSidePanelChanged: {
+        if (win.showChordsSidePanel && win.activeChordSheetIndex >= 0) {
+            win.chordsAutoFollow = true;
+            Qt.callLater(function() {
+                if (chordsListView.count > win.activeChordSheetIndex) {
+                    chordsListView.currentIndex = win.activeChordSheetIndex;
                 }
-            }
+            });
         }
-        return "<pre style='margin:0;white-space:pre-wrap;font-family:monospace;'>" + out.join("\n") + "</pre>";
     }
 
     Connections {
         target: win.backend
         ignoreUnknownSignals: true
         function onTrackIdChanged() {
-            if (win.chordsPanelOpen && win.backend && win.backend.hasTrack
+            if (win.chordsEnabled && win.backend && win.backend.hasTrack
                 && typeof win.backend.fetchChordsForCurrent === "function") {
+                win.chordsAutoFollow = true;
                 win.backend.fetchChordsForCurrent(false);
             }
         }
@@ -509,10 +551,12 @@ Window {
         focus: true
 
         Keys.onEscapePressed: {
-            if (win.chordsPanelOpen) {
-                win.chordsPanelOpen = false;
+            if (win.chordsSheetOpen) {
+                win.chordsSheetOpen = false;
             } else if (win.syncOpen) {
                 win.closeSync();
+            } else if (win.chordsEnabled) {
+                win.chordsEnabled = false;
             } else {
                 win.closeCinema();
             }
@@ -660,7 +704,7 @@ Window {
             acceptedButtons: Qt.NoButton
             hoverEnabled: true
             propagateComposedEvents: true
-            cursorShape: (win.controlsActive || themePopup.visible || win.syncOpen || win.chordsPanelOpen)
+            cursorShape: (win.controlsActive || themePopup.visible || win.syncOpen || win.showChordsSidePanel || chordsToolbarHover.hovered)
                 ? Qt.ArrowCursor : Qt.BlankCursor
         }
 
@@ -1200,14 +1244,16 @@ Window {
                 ToolTip.delay: 300
             }
 
-            // Guitar chords side panel toggle
+            // Guitar chords toggle (inline on Classic lyrics, synced side sheet optionally / on other themes)
             Rectangle {
                 width: chordsChipRow.implicitWidth + 20
                 height: 34
                 radius: 17
-                color: win.chipFill(chordsChipMouse.containsMouse || win.chordsPanelOpen ? 0.24 : 0.12)
+                color: win.chipFill(chordsChipMouse.containsMouse || win.chordsEnabled ? 0.24 : 0.12)
                 border.width: 1
-                border.color: win._chordsErrorSafe !== "" ? Qt.rgba(1, 0.45, 0.4, 0.7) : win.chipFill(0.16)
+                border.color: win._chordsErrorSafe !== ""
+                    ? Qt.rgba(1, 0.45, 0.4, 0.7)
+                    : (win.chordsEnabled ? Qt.rgba(1, 0.82, 0.4, 0.65) : win.chipFill(0.16))
                 Behavior on color { ColorAnimation { duration: 120 } }
 
                 Row {
@@ -1218,7 +1264,7 @@ Window {
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
                         text: "♫"
-                        color: win.chipInk
+                        color: win.chordsEnabled ? "#ffd166" : win.chipInk
                         font.family: "Noto Sans"
                         font.pixelSize: 14
                         font.weight: Font.Bold
@@ -1227,7 +1273,7 @@ Window {
                     Text {
                         anchors.verticalCenter: parent.verticalCenter
                         text: i18n("Chords")
-                        color: win.chipInk
+                        color: win.chordsEnabled ? "#ffd166" : win.chipInk
                         font.family: "Noto Sans"
                         font.pixelSize: 12
                         font.weight: Font.DemiBold
@@ -1239,11 +1285,11 @@ Window {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
-                    onClicked: win.toggleChordsPanel()
+                    onClicked: win.toggleChords()
                 }
 
                 ToolTip.visible: chordsChipMouse.containsMouse
-                ToolTip.text: i18n("Guitar chords (fetch)")
+                ToolTip.text: i18n("Show guitar chords with lyrics")
                 ToolTip.delay: 300
             }
 
@@ -1457,12 +1503,303 @@ Window {
             }
         }
 
-        // Guitar chords side panel: stays visible while open regardless of controlsActive fade.
+        // Compact floating inline-chords toolbar (Classic theme when side sheet is closed).
+        Rectangle {
+            id: chordsToolbar
+            z: 21
+            visible: win.showChordsToolbar
+            anchors.top: parent.top
+            anchors.right: parent.right
+            anchors.topMargin: 64
+            anchors.rightMargin: 24
+            height: 40
+            width: Math.min(chordsToolbarRow.implicitWidth + 20, Math.max(240, win.width - 48))
+            radius: 20
+            color: Qt.rgba(0.04, 0.05, 0.08, 0.84)
+            border.width: 1
+            border.color: Qt.rgba(1, 0.82, 0.4, 0.30)
+            opacity: (win.controlsActive || chordsToolbarHover.hovered || win._chordsLoadingSafe || win._chordsErrorSafe !== "") ? 0.96 : 0.38
+            Behavior on opacity { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+            HoverHandler { id: chordsToolbarHover }
+
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.AllButtons
+                cursorShape: Qt.ArrowCursor
+                onPressed: function(mouse) { mouse.accepted = true; }
+            }
+
+            Row {
+                id: chordsToolbarRow
+                anchors.centerIn: parent
+                spacing: 8
+
+                // Inline status when fetching or errored
+                BusyIndicator {
+                    visible: win._chordsLoadingSafe
+                    running: win._chordsLoadingSafe
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 20
+                    height: 20
+                }
+
+                Text {
+                    visible: win._chordsLoadingSafe
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: i18n("Fetching chords…")
+                    color: Qt.rgba(1, 1, 1, 0.82)
+                    font.family: "Noto Sans"
+                    font.pixelSize: 12
+                }
+
+                Text {
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe !== ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: win._chordsErrorSafe
+                    color: "#ff9b8a"
+                    font.family: "Noto Sans"
+                    font.pixelSize: 12
+                    elide: Text.ElideRight
+                    width: Math.min(implicitWidth, 220)
+                }
+
+                Rectangle {
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe !== ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 24
+                    width: tbRetryTxt.implicitWidth + 16
+                    radius: 12
+                    color: tbRetryMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.24) : Qt.rgba(1, 1, 1, 0.12)
+                    Text {
+                        id: tbRetryTxt
+                        anchors.centerIn: parent
+                        text: i18n("Retry")
+                        color: "#ffffff"
+                        font.family: "Noto Sans"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+                    MouseArea {
+                        id: tbRetryMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (win.backend && typeof win.backend.fetchChordsForCurrent === "function") {
+                                win.backend.fetchChordsForCurrent(true);
+                            }
+                        }
+                    }
+                }
+
+                // Capo badge
+                Rectangle {
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe === "" && win._chordsCapoSafe > 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 24
+                    width: tbCapoTxt.implicitWidth + 14
+                    radius: 12
+                    color: Qt.rgba(1, 0.82, 0.4, 0.18)
+                    border.width: 1
+                    border.color: Qt.rgba(1, 0.82, 0.4, 0.45)
+                    Text {
+                        id: tbCapoTxt
+                        anchors.centerIn: parent
+                        text: i18n("Capo %1", win._chordsCapoSafe)
+                        color: "#ffd166"
+                        font.family: "Noto Sans"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+                }
+
+                // Version selector
+                ComboBox {
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe === "" && win._chordsVersionLabels.length > 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(200, Math.max(120, Math.round(win.width * 0.14)))
+                    height: 26
+                    model: win._chordsVersionLabels
+                    currentIndex: win._chordsVersionIndexSafe >= 0 ? win._chordsVersionIndexSafe : 0
+                    onActivated: function(index) {
+                        if (win.backend && typeof win.backend.selectChordsVersion === "function") {
+                            win.backend.selectChordsVersion(index);
+                        }
+                        keyRoot.forceActiveFocus();
+                    }
+                }
+
+                // Transpose [-][0][+]
+                Row {
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe === ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 2
+
+                    Rectangle {
+                        width: 24; height: 24; radius: 7
+                        color: tbTrMinus.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                        Text { anchors.centerIn: parent; text: "−"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.Bold }
+                        MouseArea {
+                            id: tbTrMinus; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: if (win.backend) win.backend.transposeChords(-1)
+                        }
+                        ToolTip.visible: tbTrMinus.containsMouse; ToolTip.text: i18n("Transpose down 1 semitone"); ToolTip.delay: 300
+                    }
+
+                    Rectangle {
+                        width: 36; height: 24; radius: 7
+                        color: tbTrReset.containsMouse ? Qt.rgba(1, 1, 1, 0.20) : Qt.rgba(1, 1, 1, 0.06)
+                        border.width: win._chordsKeySafe !== 0 ? 1 : 0
+                        border.color: Qt.rgba(1, 0.82, 0.4, 0.5)
+                        Text {
+                            anchors.centerIn: parent
+                            text: win._chordsKeySafe === 0 ? "Key"
+                                : (win._chordsKeySafe > 0 ? "+" + win._chordsKeySafe : "−" + Math.abs(win._chordsKeySafe))
+                            color: win._chordsKeySafe !== 0 ? "#ffd166" : "#ffffff"
+                            font.family: "Noto Sans"; font.pixelSize: 11; font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            id: tbTrReset; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: if (win.backend) win.backend.transposeChords(0)
+                        }
+                        ToolTip.visible: tbTrReset.containsMouse; ToolTip.text: i18n("Reset key"); ToolTip.delay: 300
+                    }
+
+                    Rectangle {
+                        width: 24; height: 24; radius: 7
+                        color: tbTrPlus.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                        Text { anchors.centerIn: parent; text: "+"; color: "#ffffff"; font.pixelSize: 13; font.weight: Font.Bold }
+                        MouseArea {
+                            id: tbTrPlus; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: if (win.backend) win.backend.transposeChords(1)
+                        }
+                        ToolTip.visible: tbTrPlus.containsMouse; ToolTip.text: i18n("Transpose up 1 semitone"); ToolTip.delay: 300
+                    }
+                }
+
+                Rectangle {
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe === ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 1; height: 18; color: Qt.rgba(1, 1, 1, 0.16)
+                }
+
+                // Magnification [-][100%][+]
+                Row {
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe === ""
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: 2
+
+                    Rectangle {
+                        width: 24; height: 24; radius: 7
+                        color: tbZoomMinus.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                        opacity: win.chordsZoom > win.minChordsZoom + 0.001 ? 1.0 : 0.4
+                        Text { anchors.centerIn: parent; text: "−"; color: "#ffd166"; font.pixelSize: 13; font.weight: Font.Bold }
+                        MouseArea {
+                            id: tbZoomMinus; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: win.setChordsZoom(win.chordsZoom - 0.1)
+                        }
+                        ToolTip.visible: tbZoomMinus.containsMouse; ToolTip.text: i18n("Smaller chords"); ToolTip.delay: 300
+                    }
+
+                    Rectangle {
+                        width: 44; height: 24; radius: 7
+                        color: tbZoomReset.containsMouse ? Qt.rgba(1, 1, 1, 0.20) : Qt.rgba(1, 1, 1, 0.06)
+                        Text {
+                            anchors.centerIn: parent
+                            text: Math.round(win.chordsZoom * 100) + "%"
+                            color: Math.abs(win.chordsZoom - 1.0) > 0.01 ? "#ffd166" : "#ffffff"
+                            font.family: "Noto Sans"; font.pixelSize: 11; font.weight: Font.DemiBold
+                        }
+                        MouseArea {
+                            id: tbZoomReset; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: win.setChordsZoom(1.0)
+                        }
+                        ToolTip.visible: tbZoomReset.containsMouse; ToolTip.text: i18n("Chord size (click to reset)"); ToolTip.delay: 300
+                    }
+
+                    Rectangle {
+                        width: 24; height: 24; radius: 7
+                        color: tbZoomPlus.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                        opacity: win.chordsZoom < win.maxChordsZoom - 0.001 ? 1.0 : 0.4
+                        Text { anchors.centerIn: parent; text: "+"; color: "#ffd166"; font.pixelSize: 13; font.weight: Font.Bold }
+                        MouseArea {
+                            id: tbZoomPlus; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: win.setChordsZoom(win.chordsZoom + 0.1)
+                        }
+                        ToolTip.visible: tbZoomPlus.containsMouse; ToolTip.text: i18n("Magnify chords"); ToolTip.delay: 300
+                    }
+                }
+
+                // Toggle full synced sheet side panel
+                Rectangle {
+                    visible: win.activeTheme.value === "classic"
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 24
+                    width: tbSheetTxt.implicitWidth + 16
+                    radius: 12
+                    color: tbSheetMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                    border.width: 1
+                    border.color: Qt.rgba(1, 1, 1, 0.16)
+                    Text {
+                        id: tbSheetTxt
+                        anchors.centerIn: parent
+                        text: i18n("Sheet")
+                        color: "#ffffff"
+                        font.family: "Noto Sans"
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
+                    }
+                    MouseArea {
+                        id: tbSheetMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: win.toggleChordsSheet()
+                    }
+                    ToolTip.visible: tbSheetMouse.containsMouse
+                    ToolTip.text: i18n("Open full synced chord sheet")
+                    ToolTip.delay: 300
+                }
+
+                // Refresh chords
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 24; height: 24; radius: 12
+                    color: tbRefMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.20) : Qt.rgba(1, 1, 1, 0.08)
+                    Kirigami.Icon { anchors.centerIn: parent; width: 13; height: 13; source: "view-refresh"; color: "#ffffff" }
+                    MouseArea {
+                        id: tbRefMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: if (win.backend) win.backend.fetchChordsForCurrent(true)
+                    }
+                    ToolTip.visible: tbRefMouse.containsMouse; ToolTip.text: i18n("Refresh chords"); ToolTip.delay: 300
+                }
+
+                // Close inline chords
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 24; height: 24; radius: 12
+                    color: tbCloseMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.20) : Qt.rgba(1, 1, 1, 0.08)
+                    Text { anchors.centerIn: parent; text: "×"; color: "#ffffff"; font.pixelSize: 15; font.weight: Font.Bold }
+                    MouseArea {
+                        id: tbCloseMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            win.chordsEnabled = false;
+                            win.chordsSheetOpen = false;
+                            keyRoot.forceActiveFocus();
+                        }
+                    }
+                    ToolTip.visible: tbCloseMouse.containsMouse; ToolTip.text: i18n("Hide chords"); ToolTip.delay: 300
+                }
+            }
+        }
+
+        // Optional synced guitar chords side panel (toggled via "Sheet", or auto-shown on non-Classic themes).
         Rectangle {
             id: chordsPanel
             z: 22
-            visible: win.chordsPanelOpen
-            width: Math.min(Math.max(360, Math.round(win.width * 0.38)), Math.max(280, win.width - 48))
+            visible: win.showChordsSidePanel
+            width: Math.min(Math.max(380, Math.round(win.width * 0.38)), Math.max(300, win.width - 48))
             anchors.top: parent.top
             anchors.bottom: parent.bottom
             anchors.right: parent.right
@@ -1470,13 +1807,17 @@ Window {
             anchors.bottomMargin: 24
             anchors.rightMargin: 24
             radius: 16
-            color: Qt.rgba(0.04, 0.05, 0.08, 0.88)
+            color: Qt.rgba(0.04, 0.05, 0.08, 0.90)
             border.width: 1
             border.color: Qt.rgba(1, 1, 1, 0.16)
             clip: true
 
             Keys.onEscapePressed: {
-                win.chordsPanelOpen = false;
+                if (win.chordsSheetOpen) {
+                    win.chordsSheetOpen = false;
+                } else {
+                    win.chordsEnabled = false;
+                }
                 keyRoot.forceActiveFocus();
             }
 
@@ -1496,7 +1837,7 @@ Window {
                 anchors.margins: 14
                 spacing: 10
 
-                // Top row: song title, capo badge, close button
+                // Top row: song title, capo badge, auto-follow toggle, refresh, close button
                 Item {
                     width: parent.width
                     height: 28
@@ -1509,7 +1850,7 @@ Window {
                         spacing: 8
 
                         Text {
-                            width: Math.min(implicitWidth, parent.width - (capoBadge.visible ? capoBadge.width + 8 : 0))
+                            width: Math.min(implicitWidth, Math.max(40, parent.width - (capoBadge.visible ? capoBadge.width + 8 : 0)))
                             anchors.verticalCenter: parent.verticalCenter
                             text: (win.backend && win.backend.chordsTitle)
                                 ? String(win.backend.chordsTitle)
@@ -1549,6 +1890,42 @@ Window {
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 6
+
+                        Rectangle {
+                            height: 26
+                            width: followLabel.implicitWidth + 16
+                            radius: 13
+                            color: win.chordsAutoFollow ? Qt.rgba(1, 0.82, 0.4, 0.22) : Qt.rgba(1, 1, 1, 0.08)
+                            border.width: 1
+                            border.color: win.chordsAutoFollow ? Qt.rgba(1, 0.82, 0.4, 0.5) : Qt.rgba(1, 1, 1, 0.14)
+
+                            Text {
+                                id: followLabel
+                                anchors.centerIn: parent
+                                text: i18n("Follow")
+                                color: win.chordsAutoFollow ? "#ffd166" : Qt.rgba(1, 1, 1, 0.72)
+                                font.family: "Noto Sans"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                            }
+
+                            MouseArea {
+                                id: followToggleMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    win.chordsAutoFollow = !win.chordsAutoFollow;
+                                    if (win.chordsAutoFollow && win.activeChordSheetIndex >= 0) {
+                                        chordsListView.currentIndex = win.activeChordSheetIndex;
+                                    }
+                                }
+                            }
+
+                            ToolTip.visible: followToggleMouse.containsMouse
+                            ToolTip.text: i18n("Auto-scroll with song")
+                            ToolTip.delay: 300
+                        }
 
                         Rectangle {
                             width: 26
@@ -1602,13 +1979,17 @@ Window {
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: {
-                                    win.chordsPanelOpen = false;
+                                    if (win.chordsSheetOpen) {
+                                        win.chordsSheetOpen = false;
+                                    } else {
+                                        win.chordsEnabled = false;
+                                    }
                                     keyRoot.forceActiveFocus();
                                 }
                             }
 
                             ToolTip.visible: chordsCloseMouse.containsMouse
-                            ToolTip.text: i18n("Close (Esc)")
+                            ToolTip.text: win.chordsSheetOpen ? i18n("Back to inline chords (Esc)") : i18n("Close (Esc)")
                             ToolTip.delay: 300
                         }
                     }
@@ -1617,7 +1998,7 @@ Window {
                 // Controls row: version ComboBox + transpose [-][offset][+]
                 Item {
                     width: parent.width
-                    height: 32
+                    height: 30
 
                     ComboBox {
                         id: chordsVersionBox
@@ -1625,7 +2006,7 @@ Window {
                         anchors.right: transposeControls.left
                         anchors.rightMargin: 10
                         anchors.verticalCenter: parent.verticalCenter
-                        height: 30
+                        height: 28
                         enabled: win._chordsVersionLabels.length > 0 && !win._chordsLoadingSafe
                         model: win._chordsVersionLabels.length > 0 ? win._chordsVersionLabels : [i18n("No versions")]
                         currentIndex: win._chordsVersionIndexSafe >= 0 ? win._chordsVersionIndexSafe : 0
@@ -1644,107 +2025,107 @@ Window {
                         spacing: 4
 
                         Rectangle {
-                            width: 28
-                            height: 28
-                            radius: 8
+                            width: 26; height: 26; radius: 8
                             color: transMinusMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
-                            border.width: 1
-                            border.color: Qt.rgba(1, 1, 1, 0.16)
-
-                            Text {
-                                anchors.centerIn: parent
-                                text: "−"
-                                color: "#ffffff"
-                                font.family: "Noto Sans"
-                                font.pixelSize: 14
-                                font.weight: Font.Bold
-                            }
-
+                            border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.16)
+                            Text { anchors.centerIn: parent; text: "−"; color: "#ffffff"; font.family: "Noto Sans"; font.pixelSize: 14; font.weight: Font.Bold }
                             MouseArea {
-                                id: transMinusMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (win.backend && typeof win.backend.transposeChords === "function") {
-                                        win.backend.transposeChords(-1);
-                                    }
-                                }
+                                id: transMinusMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: if (win.backend && typeof win.backend.transposeChords === "function") win.backend.transposeChords(-1)
                             }
-
-                            ToolTip.visible: transMinusMouse.containsMouse
-                            ToolTip.text: i18n("Transpose down 1 semitone")
-                            ToolTip.delay: 300
+                            ToolTip.visible: transMinusMouse.containsMouse; ToolTip.text: i18n("Transpose down 1 semitone"); ToolTip.delay: 300
                         }
 
                         Rectangle {
-                            width: 44
-                            height: 28
-                            radius: 8
+                            width: 40; height: 26; radius: 8
                             color: transResetMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.06)
-                            border.width: 1
-                            border.color: win._chordsKeySafe !== 0 ? Qt.rgba(1, 0.82, 0.4, 0.5) : Qt.rgba(1, 1, 1, 0.14)
-
+                            border.width: 1; border.color: win._chordsKeySafe !== 0 ? Qt.rgba(1, 0.82, 0.4, 0.5) : Qt.rgba(1, 1, 1, 0.14)
                             Text {
                                 anchors.centerIn: parent
-                                text: win._chordsKeySafe === 0
-                                    ? "0"
+                                text: win._chordsKeySafe === 0 ? "0"
                                     : (win._chordsKeySafe > 0 ? "+" + win._chordsKeySafe : "−" + Math.abs(win._chordsKeySafe))
                                 color: win._chordsKeySafe !== 0 ? "#ffd166" : "#ffffff"
-                                font.family: "Noto Sans"
-                                font.pixelSize: 12
-                                font.weight: Font.DemiBold
+                                font.family: "Noto Sans"; font.pixelSize: 12; font.weight: Font.DemiBold
                             }
-
                             MouseArea {
-                                id: transResetMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (win.backend && typeof win.backend.transposeChords === "function") {
-                                        win.backend.transposeChords(0);
-                                    }
-                                }
+                                id: transResetMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: if (win.backend && typeof win.backend.transposeChords === "function") win.backend.transposeChords(0)
                             }
-
-                            ToolTip.visible: transResetMouse.containsMouse
-                            ToolTip.text: i18n("Transpose offset (click to reset)")
-                            ToolTip.delay: 300
+                            ToolTip.visible: transResetMouse.containsMouse; ToolTip.text: i18n("Transpose offset (click to reset)"); ToolTip.delay: 300
                         }
 
                         Rectangle {
-                            width: 28
-                            height: 28
-                            radius: 8
+                            width: 26; height: 26; radius: 8
                             color: transPlusMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
-                            border.width: 1
-                            border.color: Qt.rgba(1, 1, 1, 0.16)
+                            border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.16)
+                            Text { anchors.centerIn: parent; text: "+"; color: "#ffffff"; font.family: "Noto Sans"; font.pixelSize: 14; font.weight: Font.Bold }
+                            MouseArea {
+                                id: transPlusMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: if (win.backend && typeof win.backend.transposeChords === "function") win.backend.transposeChords(1)
+                            }
+                            ToolTip.visible: transPlusMouse.containsMouse; ToolTip.text: i18n("Transpose up 1 semitone"); ToolTip.delay: 300
+                        }
+                    }
+                }
 
+                // Magnification row: [-][100%][+]
+                Item {
+                    width: parent.width
+                    height: 26
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: i18n("Chord Size")
+                        color: Qt.rgba(1, 1, 1, 0.68)
+                        font.family: "Noto Sans"
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+
+                    Row {
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 4
+
+                        Rectangle {
+                            width: 26; height: 24; radius: 7
+                            color: zoomMinusMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                            border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.16)
+                            opacity: win.chordsZoom > win.minChordsZoom + 0.001 ? 1.0 : 0.4
+                            Text { anchors.centerIn: parent; text: "−"; color: "#ffd166"; font.family: "Noto Sans"; font.pixelSize: 14; font.weight: Font.Bold }
+                            MouseArea {
+                                id: zoomMinusMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: win.setChordsZoom(win.chordsZoom - 0.1)
+                            }
+                        }
+
+                        Rectangle {
+                            width: 48; height: 24; radius: 7
+                            color: zoomResetMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.06)
+                            border.width: 1; border.color: Math.abs(win.chordsZoom - 1.0) > 0.01 ? Qt.rgba(1, 0.82, 0.4, 0.5) : Qt.rgba(1, 1, 1, 0.14)
                             Text {
                                 anchors.centerIn: parent
-                                text: "+"
-                                color: "#ffffff"
-                                font.family: "Noto Sans"
-                                font.pixelSize: 14
-                                font.weight: Font.Bold
+                                text: Math.round(win.chordsZoom * 100) + "%"
+                                color: Math.abs(win.chordsZoom - 1.0) > 0.01 ? "#ffd166" : "#ffffff"
+                                font.family: "Noto Sans"; font.pixelSize: 11; font.weight: Font.DemiBold
                             }
-
                             MouseArea {
-                                id: transPlusMouse
-                                anchors.fill: parent
-                                hoverEnabled: true
-                                cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    if (win.backend && typeof win.backend.transposeChords === "function") {
-                                        win.backend.transposeChords(1);
-                                    }
-                                }
+                                id: zoomResetMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: win.setChordsZoom(1.0)
                             }
+                        }
 
-                            ToolTip.visible: transPlusMouse.containsMouse
-                            ToolTip.text: i18n("Transpose up 1 semitone")
-                            ToolTip.delay: 300
+                        Rectangle {
+                            width: 26; height: 24; radius: 7
+                            color: zoomPlusMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                            border.width: 1; border.color: Qt.rgba(1, 1, 1, 0.16)
+                            opacity: win.chordsZoom < win.maxChordsZoom - 0.001 ? 1.0 : 0.4
+                            Text { anchors.centerIn: parent; text: "+"; color: "#ffd166"; font.family: "Noto Sans"; font.pixelSize: 14; font.weight: Font.Bold }
+                            MouseArea {
+                                id: zoomPlusMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: win.setChordsZoom(win.chordsZoom + 0.1)
+                            }
                         }
                     }
                 }
@@ -1760,13 +2141,13 @@ Window {
                 color: Qt.rgba(1, 1, 1, 0.12)
             }
 
-            // Body: loading / error / scrollable monospace chord sheet
+            // Body: loading / error / smooth-scrolling synced ListView chord sheet
             Item {
                 anchors.top: chordsDivider.bottom
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
-                anchors.margins: 12
+                anchors.margins: 10
 
                 Column {
                     anchors.centerIn: parent
@@ -1838,52 +2219,148 @@ Window {
                     }
                 }
 
-                Flickable {
-                    id: chordsFlick
+                ListView {
+                    id: chordsListView
                     anchors.fill: parent
-                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe === "" && win._chordsDisplayText !== ""
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe === "" && win.chordSheetLines.length > 0
                     clip: true
-                    contentWidth: width
-                    contentHeight: chordsTextEdit.implicitHeight + 16
+                    model: win.chordSheetLines
                     boundsBehavior: Flickable.StopAtBounds
+                    highlightRangeMode: win.chordsAutoFollow ? ListView.StrictlyEnforceRange : ListView.NoHighlightRange
+                    preferredHighlightBegin: height * 0.28
+                    preferredHighlightEnd: height * 0.40
+                    highlightMoveDuration: 420
+                    highlightMoveVelocity: -1
+                    topMargin: 8
+                    bottomMargin: Math.round(height * 0.45)
+                    cacheBuffer: Math.max(800, height * 2)
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-                    // Gently scroll to the matched lyric line when activeChordLineIndex changes.
-                    Connections {
-                        target: win
-                        function onActiveChordLineIndexChanged() {
-                            const lineIdx = win.activeChordLineIndex;
-                            if (lineIdx < 0 || chordsFlick.dragging || chordsFlick.flicking) {
-                                return;
-                            }
-                            const totalLines = Math.max(1, win._chordsDisplayText.split("\n").length);
-                            const maxScroll = Math.max(0, chordsFlick.contentHeight - chordsFlick.height);
-                            if (maxScroll <= 0) {
-                                return;
-                            }
-                            const ratio = Math.max(0, Math.min(1, lineIdx / totalLines));
-                            const targetY = Math.max(0, Math.min(maxScroll, ratio * chordsFlick.contentHeight - chordsFlick.height * 0.3));
-                            chordsFlick.contentY = targetY;
-                        }
+                    onMovementStarted: {
+                        win.chordsAutoFollow = false;
                     }
 
-                    TextEdit {
-                        id: chordsTextEdit
-                        width: chordsFlick.width - 10
-                        readOnly: true
-                        selectByMouse: true
-                        activeFocusOnPress: false
-                        wrapMode: TextEdit.Wrap
-                        textFormat: TextEdit.RichText
-                        text: win.formattedChordsHtml
-                        color: Qt.rgba(1, 1, 1, 0.92)
-                        selectionColor: Qt.rgba(1, 0.82, 0.4, 0.35)
-                        selectedTextColor: "#ffffff"
-                        font.family: "Monospace"
-                        font.pixelSize: 13
-                        Keys.onEscapePressed: {
-                            win.chordsPanelOpen = false;
-                            keyRoot.forceActiveFocus();
+                    LyricWheelScroller {
+                        id: chordsWheelScroller
+                        flickable: chordsListView
+                        notchStep: Math.round(42 * win.chordsZoom)
+                        touchpadGain: 2.5
+                        onScrolled: win.chordsAutoFollow = false
+                    }
+
+                    WheelHandler {
+                        acceptedDevices: PointerDevice.AllDevices
+                        onWheel: function(event) { chordsWheelScroller.wheel(event); }
+                    }
+
+                    delegate: Rectangle {
+                        id: sheetLineDelegate
+                        required property var modelData
+                        required property int index
+
+                        readonly property bool isBlank: modelData.kind === "blank"
+                        readonly property bool isSection: modelData.kind === "section"
+                        readonly property bool isChordsOnly: modelData.kind === "chords"
+                        readonly property bool isActive: index === win.activeChordSheetIndex
+                        readonly property int linkedLyricIdx: (win.chordsAligned && win.chordsAligned.sheetToLyric
+                            && index < win.chordsAligned.sheetToLyric.length)
+                            ? win.chordsAligned.sheetToLyric[index] : -1
+                        readonly property int baseFontPx: Math.max(10, Math.round(14 * win.chordsZoom))
+
+                        width: chordsListView.width - 8
+                        height: isBlank
+                            ? Math.round(10 * win.chordsZoom)
+                            : Math.max(sheetLineText.implicitHeight + (isSection ? 10 : 6), Math.round(baseFontPx * 1.45))
+                        radius: 6
+                        color: isActive
+                            ? Qt.rgba(1, 0.82, 0.4, 0.16)
+                            : (sheetLineMouse.containsMouse && linkedLyricIdx >= 0 ? Qt.rgba(1, 1, 1, 0.08) : "transparent")
+                        Behavior on color { ColorAnimation { duration: 180 } }
+
+                        Rectangle {
+                            visible: sheetLineDelegate.isActive
+                            anchors.left: parent.left
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            anchors.topMargin: 3
+                            anchors.bottomMargin: 3
+                            width: 3
+                            radius: 1.5
+                            color: "#ffd166"
+                        }
+
+                        Text {
+                            id: sheetLineText
+                            visible: !sheetLineDelegate.isBlank
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 6
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.verticalCenterOffset: sheetLineDelegate.isSection ? 2 : 0
+                            wrapMode: Text.Wrap
+                            textFormat: sheetLineDelegate.isSection ? Text.PlainText : Text.RichText
+                            text: sheetLineDelegate.isSection
+                                ? sheetLineDelegate.modelData.label.toUpperCase()
+                                : (sheetLineDelegate.isChordsOnly
+                                    ? win._escapeHtml(sheetLineDelegate.modelData.text)
+                                    : win._formatSheetLineHtml(sheetLineDelegate.modelData.raw))
+                            color: sheetLineDelegate.isSection ? "#8ecae6"
+                                : (sheetLineDelegate.isChordsOnly ? "#ffd166"
+                                    : (sheetLineDelegate.isActive ? "#ffffff" : Qt.rgba(1, 1, 1, 0.84)))
+                            font.family: sheetLineDelegate.isSection ? "Noto Sans" : "Monospace"
+                            font.pixelSize: sheetLineDelegate.isSection
+                                ? Math.max(10, Math.round(sheetLineDelegate.baseFontPx * 0.82))
+                                : sheetLineDelegate.baseFontPx
+                            font.weight: (sheetLineDelegate.isSection || sheetLineDelegate.isChordsOnly || sheetLineDelegate.isActive)
+                                ? Font.Bold : Font.Normal
+                            font.letterSpacing: sheetLineDelegate.isSection ? 1.2 : 0
+                        }
+
+                        MouseArea {
+                            id: sheetLineMouse
+                            anchors.fill: parent
+                            hoverEnabled: sheetLineDelegate.linkedLyricIdx >= 0
+                            cursorShape: sheetLineDelegate.linkedLyricIdx >= 0 ? Qt.PointingHandCursor : Qt.ArrowCursor
+                            onClicked: {
+                                if (sheetLineDelegate.linkedLyricIdx >= 0 && win.backend) {
+                                    win.backend.seekToLine(sheetLineDelegate.linkedLyricIdx);
+                                    win.chordsAutoFollow = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Resume Follow button when user scrolled the sheet manually
+                Rectangle {
+                    visible: !win.chordsAutoFollow && !win._chordsLoadingSafe && win._chordsErrorSafe === "" && win.chordSheetLines.length > 0
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    anchors.bottom: parent.bottom
+                    anchors.bottomMargin: 10
+                    radius: 14
+                    width: resumeChordsFollowText.implicitWidth + 22
+                    height: 28
+                    color: Qt.rgba(1, 0.82, 0.4, 0.92)
+
+                    Text {
+                        id: resumeChordsFollowText
+                        anchors.centerIn: parent
+                        text: i18n("Resume Follow")
+                        color: "#091014"
+                        font.family: "Noto Sans"
+                        font.pixelSize: 11
+                        font.weight: Font.Bold
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            win.chordsAutoFollow = true;
+                            if (win.activeChordSheetIndex >= 0) {
+                                chordsListView.currentIndex = win.activeChordSheetIndex;
+                            }
                         }
                     }
                 }
@@ -1901,6 +2378,9 @@ Window {
                 fontScale: win.cinemaFontScale
                 minFontScale: win.minFontScale
                 maxFontScale: win.maxFontScale
+                chordsEnabled: win.chordsEnabled
+                chordsByLine: win.chordsByLine
+                chordsScale: win.chordsZoom
                 onFontScaleRequested: function(scale) { win.setFontScale(scale); }
                 onCloseRequested: win.closeCinema()
                 onWakeRequested: win.wakeControls()

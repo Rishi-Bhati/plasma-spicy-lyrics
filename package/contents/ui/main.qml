@@ -64,8 +64,12 @@ PlasmoidItem {
             mainRoot: main
             cinemaTheme: Plasmoid.configuration.cinemaTheme
             cinemaFontScale: Plasmoid.configuration.cinemaFontScale
+            chordsZoom: Plasmoid.configuration.chordsZoom
             onFontScaleChangeRequested: function(scale) {
                 Plasmoid.configuration.cinemaFontScale = scale;
+            }
+            onChordsZoomChangeRequested: function(zoom) {
+                Plasmoid.configuration.chordsZoom = zoom;
             }
             // Theme picker in the full-screen window: persist the choice so
             // settings and the window stay in sync (and it survives restarts).
