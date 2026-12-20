@@ -69,6 +69,7 @@ Item {
     property int karaokePid: 0
     property string karaokeCmd: ""
     property bool karaokeUsedFallback: false
+    property int karaokeRechecks: 0
     property string karaokeProbeCmd: ""
     property var karaokeSocket: null
     readonly property string karaokeTip: {
@@ -1081,7 +1082,12 @@ Item {
         stopKaraoke(true);
     }
 
-    onKaraokeWantedChanged: restartLater(karaokeTimer, 50)
+    onKaraokeWantedChanged: {
+        if (karaokeWanted) {
+            karaokeRechecks = 0;
+        }
+        restartLater(karaokeTimer, 50);
+    }
     onKaraokePythonChanged: if (karaokeWanted) restartLater(karaokeTimer, 300)
     onKaraokeEngineChanged: if (karaokeWanted) restartLater(karaokeTimer, 300)
 
@@ -1165,8 +1171,14 @@ Item {
 
     function handleKaraoke(msg) {
         const state = String(msg.state || "");
+        if (msg.fallback !== undefined) {
+            root.karaokeUsedFallback = Boolean(msg.fallback);
+        }
         if (msg.engine && state !== "loading") {
             root.karaokeEngineName = String(msg.engine);
+            if (root.karaokeEngineName.indexOf("demucs") === 0) {
+                root.karaokeRechecks = 0;
+            }
         }
         if (state === "running") {
             // The measured delay wobbles by a few ms; only follow real changes.
@@ -1484,9 +1496,12 @@ Item {
         }
     }
 
-    // Only active when karaoke fell back to python3 because the configured Python was
-    // missing at launch (e.g. drive unmounted). Rechecks every 15 s and gracefully
-    // restarts karaoke once the configured Python becomes executable.
+    // Only active when karaoke is running center-cancel because of a fallback: the
+    // configured Python was missing at launch (e.g. drive unmounted), or the GPU warmup
+    // measured slow on a cold GPU and auto mode gave up. Rechecks every 15 s and
+    // gracefully restarts karaoke once the configured Python is executable (for a slow
+    // GPU the first attempt's warmup passes have ramped the clocks by then). Capped at
+    // two restarts per toggle-on so a genuinely slow GPU does not loop forever.
     Timer {
         id: karaokeRecheckTimer
         interval: 15000
@@ -1496,6 +1511,7 @@ Item {
             && root.karaokeEngineName === "center"
             && root.karaokeEngine !== "center"
             && root.karaokeUsedFallback
+            && root.karaokeRechecks < 2
             && root.karaokePython.trim() !== ""
             && !karaokeStopTimer.running
         onTriggered: {
@@ -1516,8 +1532,10 @@ Item {
             }
             root.karaokeProbeCmd = "";
             if (exitCode === 0 && root.karaokeWanted && root.karaokeUsedFallback
+                && root.karaokeRechecks < 2
                 && root.karaokeEngineName === "center" && root.karaokeEngine !== "center") {
                 root.karaokeUsedFallback = false;
+                root.karaokeRechecks += 1;
                 root.startKaraoke();
             }
         }

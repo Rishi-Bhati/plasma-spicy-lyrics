@@ -388,6 +388,7 @@ class CenterEngine:
     name = "center"
     lookahead = 0
     block = 1024
+    slow_fallback = False  # set when auto mode gave up on a slow first GPU measurement
 
     def process(self, mix):  # mix: (frames, 2) float32 numpy
         side = (mix[:, 0] - mix[:, 1]) * 0.5
@@ -461,27 +462,32 @@ def make_engine(kind, block_ms):
             device = "cuda" if info["cuda"] else "cpu"
             block = int(RATE * block_ms / 1000)
             eng = DemucsEngine(block, device)
-            # The first passes are slow (kernel selection, cold GPU clocks), and a single
-            # timed pass can spike and wrongly fall back to center. Time steady state as
-            # the median of several passes after two warm-ups; if that is still too slow,
-            # measure once more (clocks may have ramped up by then) before giving up.
+            # The first passes are slow (kernel selection, cold GPU clocks: an idle GPU
+            # downclocks and early passes can run at half speed), and a single timed pass
+            # can spike and wrongly fall back to center for the whole session. Keep
+            # running passes until the median of the last five is fast enough (the GPU
+            # ramps its clocks under sustained load), bounded by pass count and time.
             import numpy as np
             noise = np.random.default_rng(0).standard_normal((block, CHANNELS)).astype(np.float32) * 0.1
             for _ in range(2):
                 eng.process(noise)
-            for attempt in range(2):
-                times = []
-                for _ in range(5):
-                    eng.process(noise)
-                    times.append(eng.lastMs)
-                times.sort()
-                eng.passMs = times[len(times) // 2]
-                eng.ring.zero_()
-                if eng.passMs <= block_ms * 0.85 or kind != "auto":
+            times = []
+            started = time.monotonic()
+            while len(times) < 24 and time.monotonic() - started < 8.0:
+                eng.process(noise)
+                times.append(eng.lastMs)
+                recent = sorted(times[-5:])
+                eng.passMs = recent[len(recent) // 2]
+                if len(times) >= 5 and eng.passMs <= block_ms * 0.85:
                     break
+            eng.ring.zero_()
             if eng.passMs > block_ms * 0.85 and kind == "auto":
-                log("GPU too slow for %d ms blocks (%.0f ms a pass), using center" % (block_ms, eng.passMs))
-                return CenterEngine()
+                log("GPU too slow for %d ms blocks (%.0f ms a pass, passes %s), using center"
+                    % (block_ms, eng.passMs, [round(t) for t in times]))
+                slow = CenterEngine()
+                slow.slow_fallback = True
+                return slow
+            log("GPU warmup: median pass %.0f ms over %d passes" % (eng.passMs, len(times)))
             return eng
         if kind == "demucs":
             raise RuntimeError("demucs is not available: " + (info["error"] or "no GPU"))
@@ -884,7 +890,8 @@ def main():
         engine = make_engine(args.engine, args.block_ms)
         if g_stop.is_set():
             return 0
-        output = router.setup_sink(lambda: send("waiting", engine=engine.name))
+        output = router.setup_sink(lambda: send("waiting", engine=engine.name,
+                                                 fallback=bool(getattr(engine, "slow_fallback", False))))
         if not output or g_stop.is_set():
             return 0
         pipe = Pipeline(engine, output, router.follow)
@@ -901,7 +908,7 @@ def main():
             if delay_ms is None:  # nothing playing through yet
                 delay_ms = (engine.lookahead + pipe.target) / RATE * 1000 + pipe.OUT_MS + pipe.IN_MS
             send("running", engine=engine.name, delayMs=round(delay_ms), passMs=round(pass_ms),
-                 dropouts=dry, output=output)
+                 dropouts=dry, output=output, fallback=bool(getattr(engine, "slow_fallback", False)))
         pipe.run(report)
         return 0
     except Exception as e:  # noqa: BLE001

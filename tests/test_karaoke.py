@@ -358,5 +358,59 @@ class FallbackFlagTests(unittest.TestCase):
         self.assertIn("cuda", info)
 
 
+class WarmupTests(unittest.TestCase):
+    """make_engine(auto) must not fall back to center just because cold-GPU-clock
+    passes are slow at first; it should keep measuring until passes ramp up."""
+
+    def setUp(self):
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("numpy not installed")
+        self.orig_engine = karaoke.DemucsEngine
+        self.orig_check = karaoke.check_engines
+
+    def tearDown(self):
+        karaoke.DemucsEngine = self.orig_engine
+        karaoke.check_engines = self.orig_check
+
+    def fake_engine(self, times):
+        seq = iter(times)
+
+        class Ring:
+            def zero_(self):
+                pass
+
+        class Fake:
+            name = "demucs-cuda"
+            lookahead = 4096
+
+            def __init__(self, block, device):
+                self.block = block
+                self.ring = Ring()
+                self.lastMs = 0.0
+                self.passMs = 0.0
+
+            def process(self, mix):
+                self.lastMs = next(seq, times[-1])
+                return mix
+
+        return Fake
+
+    def test_cold_clocks_ramp_up_and_engine_is_used(self):
+        karaoke.DemucsEngine = self.fake_engine([300.0] * 12 + [130.0] * 20)
+        karaoke.check_engines = lambda: {"center": True, "demucs": True, "cuda": True, "error": ""}
+        eng = karaoke.make_engine("auto", 250)
+        self.assertEqual(eng.name, "demucs-cuda")
+        self.assertLessEqual(eng.passMs, 250 * 0.85)
+
+    def test_genuinely_slow_gpu_falls_back_and_marks_slow_fallback(self):
+        karaoke.DemucsEngine = self.fake_engine([400.0] * 40)
+        karaoke.check_engines = lambda: {"center": True, "demucs": True, "cuda": True, "error": ""}
+        eng = karaoke.make_engine("auto", 250)
+        self.assertIsInstance(eng, karaoke.CenterEngine)
+        self.assertTrue(eng.slow_fallback)
+
+
 if __name__ == "__main__":
     unittest.main()
