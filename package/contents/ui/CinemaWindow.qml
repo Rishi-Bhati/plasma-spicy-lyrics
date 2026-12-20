@@ -184,11 +184,13 @@ Window {
         }));
     }
     readonly property var stemPresets: [
-        { id: "full", label: i18n("Full Mix"), gains: { vocals: 1, drums: 1, bass: 1, other: 1 } },
-        { id: "karaoke", label: i18n("Karaoke"), gains: { vocals: 0, drums: 1, bass: 1, other: 1 } },
-        { id: "acapella", label: i18n("Acapella"), gains: { vocals: 1, drums: 0, bass: 0, other: 0 } },
-        { id: "drums", label: i18n("Drums Only"), gains: { vocals: 0, drums: 1, bass: 0, other: 0 } },
-        { id: "bass", label: i18n("Bass Only"), gains: { vocals: 0, drums: 0, bass: 1, other: 0 } }
+        { id: "full", label: i18n("Full Mix"), gains: { vocals: 1, drums: 1, bass: 1, other: 1, guitar: 1, piano: 1 } },
+        { id: "karaoke", label: i18n("Karaoke"), gains: { vocals: 0, drums: 1, bass: 1, other: 1, guitar: 1, piano: 1 } },
+        { id: "acapella", label: i18n("Acapella"), gains: { vocals: 1, drums: 0, bass: 0, other: 0, guitar: 0, piano: 0 } },
+        { id: "drums", label: i18n("Drums Only"), gains: { vocals: 0, drums: 1, bass: 0, other: 0, guitar: 0, piano: 0 } },
+        { id: "bass", label: i18n("Bass Only"), gains: { vocals: 0, drums: 0, bass: 1, other: 0, guitar: 0, piano: 0 } },
+        { id: "piano", label: i18n("Piano Only"), gains: { vocals: 0, drums: 0, bass: 0, other: 0, guitar: 0, piano: 1 } },
+        { id: "guitar", label: i18n("Guitar Only"), gains: { vocals: 0, drums: 0, bass: 0, other: 0, guitar: 1, piano: 0 } }
     ]
 
     function stemGain(key) {
@@ -209,7 +211,9 @@ Window {
         return Math.abs(stemGain("vocals") - gains.vocals) < 0.01
             && Math.abs(stemGain("drums") - gains.drums) < 0.01
             && Math.abs(stemGain("bass") - gains.bass) < 0.01
-            && Math.abs(stemGain("other") - gains.other) < 0.01;
+            && Math.abs(stemGain("other") - gains.other) < 0.01
+            && (gains.piano === undefined || Math.abs(stemGain("piano") - gains.piano) < 0.01)
+            && (gains.guitar === undefined || Math.abs(stemGain("guitar") - gains.guitar) < 0.01);
     }
 
     // Emitted when the user picks a theme in the top-right picker; the owner

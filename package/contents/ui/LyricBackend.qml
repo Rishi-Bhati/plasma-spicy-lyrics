@@ -1247,7 +1247,7 @@ Item {
         const names = root.stemSources && root.stemSources.length > 0 ? root.stemSources
             : ["vocals", "drums", "bass", "other", "guitar", "piano"];
         const keep = { "full": null, "karaoke": "not-vocals", "acapella": "vocals",
-                       "drums": "drums", "bass": "bass" }[preset];
+                       "drums": "drums", "bass": "bass", "piano": "piano", "guitar": "guitar" }[preset];
         if (keep === undefined) {
             return;
         }
