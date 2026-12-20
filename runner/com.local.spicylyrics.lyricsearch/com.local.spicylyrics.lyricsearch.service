@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=com.local.spicylyrics.lyricsearch
+Exec=/home/rishi/.local/share/krunner/dbusplugins/spicylyrics_runner.py

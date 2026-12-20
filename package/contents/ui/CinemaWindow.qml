@@ -135,7 +135,10 @@ Window {
         inhibitCmd = "";
     }
 
-    Component.onDestruction: stopInhibitor()
+    Component.onDestruction: {
+        stopInhibitor();
+        stopClipRecording();
+    }
 
     RunCommand {
         id: inhibitRunner
@@ -147,6 +150,147 @@ Window {
             const m = String(stdout || "").match(/\d+/);
             win.inhibitPid = m ? parseInt(m[0]) : 0;
         }
+    }
+
+    // Shift+R clip recorder: streams themeLoader frames to a temp dir at <=15 fps
+    // while clipRecord.py captures default-sink audio and muxes an MP4.
+    // Note: on 4K displays grabToImage readback + PNG encoding may run slower than 15 fps;
+    // clipGrabPending keeps at most one frame in RAM at a time.
+    readonly property string clipScriptPath: Qt.resolvedUrl("tools/clipRecord.py").toString().replace(/^file:\/\//, "")
+    property bool clipRecording: false
+    property bool clipMuxing: false
+    property string clipDir: ""
+    property string clipMktempCmd: ""
+    property string clipRecordCmd: ""
+    property int clipSeq: 0
+    property int clipFrameIndex: 0
+    property bool clipGrabPending: false
+    property real clipStartMs: 0
+    property int clipElapsedSec: 0
+
+    function shellQuote(value) {
+        return "'" + String(value).replace(/'/g, "'\\''") + "'";
+    }
+
+    function cleanupClipDir(dir) {
+        if (dir !== "") {
+            clipSeq += 1;
+            clipCleanupRunner.run("rm -rf " + shellQuote(dir) + " #" + clipSeq);
+        }
+    }
+
+    function startClipRecording() {
+        if (clipRecording || clipMktempCmd !== "" || clipRecordCmd !== "") {
+            return;
+        }
+        clipRecording = true;
+        clipMuxing = false;
+        clipElapsedSec = 0;
+        clipFrameIndex = 0;
+        clipGrabPending = false;
+        clipSeq += 1;
+        clipMktempCmd = "mktemp -d /tmp/spicylyrics-clip-XXXXXX #" + clipSeq;
+        clipMktempRunner.run(clipMktempCmd);
+    }
+
+    function stopClipRecording() {
+        clipFrameTimer.stop();
+        if (clipRecordCmd !== "") {
+            clipRecordRunner.stop(clipRecordCmd);
+            clipRecordCmd = "";
+        }
+        if (clipMktempCmd !== "") {
+            clipMktempRunner.stop(clipMktempCmd);
+            clipMktempCmd = "";
+        }
+        const dir = clipDir;
+        clipDir = "";
+        clipRecording = false;
+        clipMuxing = false;
+        clipGrabPending = false;
+        cleanupClipDir(dir);
+    }
+
+    function grabClipFrame() {
+        if (!clipRecording || clipMuxing || clipDir === "" || clipGrabPending || !themeLoader.item) {
+            return;
+        }
+        clipGrabPending = true;
+        const targetDir = clipDir;
+        themeLoader.grabToImage(function(result) {
+            win.clipGrabPending = false;
+            if (!win.clipRecording || win.clipMuxing || win.clipDir !== targetDir || !result) {
+                return;
+            }
+            const padded = ("000000" + win.clipFrameIndex).slice(-6);
+            if (result.saveToFile(targetDir + "/frame_" + padded + ".png")) {
+                win.clipFrameIndex += 1;
+            }
+        });
+    }
+
+    Timer {
+        id: clipFrameTimer
+        interval: 67
+        repeat: true
+        running: false
+        onTriggered: {
+            const elapsedMs = Date.now() - win.clipStartMs;
+            win.clipElapsedSec = Math.min(15, Math.floor(elapsedMs / 1000));
+            if (elapsedMs >= 15000) {
+                clipFrameTimer.stop();
+                win.clipMuxing = true;
+                return;
+            }
+            win.grabClipFrame();
+        }
+    }
+
+    RunCommand {
+        id: clipMktempRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout) {
+            if (cmd !== win.clipMktempCmd) {
+                return;
+            }
+            win.clipMktempCmd = "";
+            const dir = String(stdout || "").trim();
+            if (!win.clipRecording || exitCode !== 0 || dir === "") {
+                win.clipRecording = false;
+                return;
+            }
+            win.clipDir = dir;
+            win.clipStartMs = Date.now();
+            win.clipSeq += 1;
+            const title = (win.backend && win.backend.title) ? String(win.backend.title) : "SpicyLyrics";
+            win.clipRecordCmd = "python3 " + win.shellQuote(win.clipScriptPath)
+                + " --dir " + win.shellQuote(dir)
+                + " --duration 15 --fps 15 --title " + win.shellQuote(title)
+                + " #" + win.clipSeq;
+            clipRecordRunner.run(win.clipRecordCmd);
+            clipFrameTimer.start();
+            win.grabClipFrame();
+        }
+    }
+
+    RunCommand {
+        id: clipRecordRunner
+        onExited: function(cmd) {
+            if (cmd !== win.clipRecordCmd) {
+                return;
+            }
+            clipFrameTimer.stop();
+            win.clipRecordCmd = "";
+            const dir = win.clipDir;
+            win.clipDir = "";
+            win.clipRecording = false;
+            win.clipMuxing = false;
+            win.clipGrabPending = false;
+            win.cleanupClipDir(dir);
+        }
+    }
+
+    RunCommand {
+        id: clipCleanupRunner
     }
 
     function wakeControls() {
@@ -306,6 +450,9 @@ Window {
             } else if (event.key === Qt.Key_K) {
                 win.backend.karaokeWanted = !win.backend.karaokeWanted;
                 event.accepted = true;
+            } else if (event.key === Qt.Key_R && (event.modifiers & Qt.ShiftModifier)) {
+                win.startClipRecording();
+                event.accepted = true;
             } else if (event.key === Qt.Key_N) {
                 win.backend.nextTrack();
                 event.accepted = true;
@@ -345,8 +492,58 @@ Window {
         }
 
         Loader {
+            id: themeLoader
             anchors.fill: parent
             sourceComponent: win.activeTheme.component
+        }
+
+        // REC indicator kept outside themeLoader so grabToImage excludes it from clips.
+        Rectangle {
+            id: clipRecPill
+            z: 30
+            visible: win.clipRecording
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.topMargin: 20
+            anchors.leftMargin: 24
+            width: clipRecRow.implicitWidth + 22
+            height: 30
+            radius: 15
+            color: Qt.rgba(0.06, 0.07, 0.10, 0.85)
+            border.width: 1
+            border.color: Qt.rgba(1, 1, 1, 0.18)
+
+            Row {
+                id: clipRecRow
+                anchors.centerIn: parent
+                spacing: 7
+
+                Rectangle {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 9
+                    height: 9
+                    radius: 5
+                    color: win.clipMuxing ? "#f5a623" : "#ff3b30"
+                    SequentialAnimation on opacity {
+                        running: win.clipRecording && !win.clipMuxing
+                        loops: Animation.Infinite
+                        onRunningChanged: if (!running) parent.opacity = 1.0
+                        NumberAnimation { to: 0.25; duration: 550; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1.0; duration: 550; easing.type: Easing.InOutSine }
+                    }
+                }
+
+                Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: win.clipMuxing
+                        ? i18n("SAVING…")
+                        : i18n("REC %1s", Math.max(0, 15 - win.clipElapsedSec))
+                    color: "#ffffff"
+                    font.family: "Noto Sans"
+                    font.pixelSize: 12
+                    font.weight: Font.Bold
+                }
+            }
         }
 
         // Full-screen cursor area above the theme (below every control): the

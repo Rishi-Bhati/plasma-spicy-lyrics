@@ -157,6 +157,7 @@ def parse_ttml(xml_text: str):
             continue
         p_begin = parse_ts_ns(_attr(p, "begin"))
         words, bg = [], []
+        translation, roman = [], []
         spans = [c for c in p if _is_tag(c, "span")]
         if spans:
             main_spans = []
@@ -166,7 +167,11 @@ def parse_ttml(xml_text: str):
                     # Background vocals: their own timed spans inside one wrapper span
                     inner = [c for c in sp if _is_tag(c, "span")]
                     bg.extend(_ttml_words(inner, p_begin) if inner else _ttml_words([sp], p_begin))
-                elif role not in ("x-translation", "x-roman"):
+                elif role == "x-translation":
+                    translation.append("".join(sp.itertext()))
+                elif role == "x-roman":
+                    roman.append("".join(sp.itertext()))
+                else:
                     main_spans.append(sp)
             words = _ttml_words(main_spans, p_begin)
             text = "".join(w["word"] for w in words).strip()
@@ -178,6 +183,13 @@ def parse_ttml(xml_text: str):
                 entry["words"] = words
             if bg:
                 entry["bg"] = bg
+            # Translation / romanization spans ride along for the themes to show
+            trans = re.sub(r"\s+", " ", "".join(translation)).strip()
+            if trans:
+                entry["translation"] = trans
+            rom = re.sub(r"\s+", " ", "".join(roman)).strip()
+            if rom:
+                entry["roman"] = rom
             agent = _attr(p, "agent")
             if agent:
                 entry["agent"] = agent

@@ -1,0 +1,30 @@
+{
+    "KPackageStructure": "Plasma/Runner",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Rishi-Bhati"
+            }
+        ],
+        "Description": "Search locally saved Spicy Lyrics (.lrc and .sync metadata) without network access",
+        "EnabledByDefault": true,
+        "Icon": "view-media-lyrics",
+        "Id": "com.local.spicylyrics.lyricsearch",
+        "License": "GPL-3.0",
+        "Name": "Spicy Lyrics Search",
+        "Version": "1.0.0"
+    },
+    "X-Plasma-API": "DBus2",
+    "X-Plasma-DBusRunner-Path": "/runner",
+    "X-Plasma-DBusRunner-Service": "com.local.spicylyrics.lyricsearch",
+    "X-Plasma-Request-Actions-Once": true,
+    "X-Plasma-Runner-Min-Letter-Count": 2,
+    "X-Plasma-Runner-Syntaxes": [
+        ":q:",
+        "lyrics :q:"
+    ],
+    "X-Plasma-Runner-Syntax-Descriptions": [
+        "Search saved Spicy Lyrics by song title or artist",
+        "Search saved Spicy Lyrics by song title or artist"
+    ]
+}

@@ -38,8 +38,33 @@ KCM.SimpleKCM {
     property bool spotifyAuthBusy: false
     readonly property string spotifyScriptPath: Qt.resolvedUrl("tools/spotifyDirect.py").toString().replace(/^file:\/\//, "")
 
+    readonly property string karaokeScriptPath: Qt.resolvedUrl("tools/karaoke.py").toString().replace(/^file:\/\//, "")
+    property string karaokeCheckState: ""
+    property bool karaokeCheckBusy: false
+    property string karaokeCheckCmd: ""
+    property int karaokeCheckSeq: 0
+
     function shellQuote(value) {
         return "'" + String(value).replace(/'/g, "'\\''") + "'";
+    }
+
+    function testKaraokeSetup() {
+        const raw = karaokePythonField.text.trim();
+        let pyCmd = "python3";
+        if (raw !== "") {
+            if (raw === "~") {
+                pyCmd = "\"$HOME\"";
+            } else if (raw.indexOf("~/") === 0) {
+                pyCmd = "\"$HOME/" + raw.slice(2).replace(/(["\\$`])/g, "\\$1") + "\"";
+            } else {
+                pyCmd = shellQuote(raw);
+            }
+        }
+        karaokeCheckSeq += 1;
+        karaokeCheckBusy = true;
+        karaokeCheckState = i18n("Checking…");
+        karaokeCheckCmd = pyCmd + " " + shellQuote(karaokeScriptPath) + " --check # " + karaokeCheckSeq;
+        karaokeCheckRunner.run(karaokeCheckCmd);
     }
 
     function checkSpotifyAuth() {
@@ -141,6 +166,34 @@ KCM.SimpleKCM {
             } else {
                 const err = String(stderr || "").trim();
                 root.spotifyAuthState = err !== "" ? ("Failed: " + err) : "Authorization failed or timed out";
+            }
+        }
+    }
+
+    RunCommand {
+        id: karaokeCheckRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout, stderr) {
+            if (cmd !== root.karaokeCheckCmd) {
+                return;
+            }
+            root.karaokeCheckCmd = "";
+            root.karaokeCheckBusy = false;
+            try {
+                const res = JSON.parse(String(stdout || "").trim());
+                if (res.demucs && res.cuda) {
+                    root.karaokeCheckState = i18n("Ready ✓ (Demucs + CUDA)");
+                } else if (res.demucs) {
+                    root.karaokeCheckState = i18n("Demucs available (CPU only — no CUDA)");
+                } else if (res.error) {
+                    root.karaokeCheckState = i18n("Center cancel only (%1)", String(res.error));
+                } else {
+                    root.karaokeCheckState = i18n("Center cancel only (no Demucs)");
+                }
+            } catch (e) {
+                const err = String(stderr || stdout || "").trim().split("\n")[0];
+                root.karaokeCheckState = err !== ""
+                    ? i18n("Check failed: %1", err)
+                    : i18n("Check failed (exit %1)", exitCode);
             }
         }
     }
@@ -336,6 +389,26 @@ KCM.SimpleKCM {
             Kirigami.FormData.label: i18n("Python with torch + demucs:")
             placeholderText: "python3"
             Layout.fillWidth: true
+        }
+
+        RowLayout {
+            Kirigami.FormData.label: i18n("Setup check:")
+            Layout.fillWidth: true
+            spacing: 10
+
+            Button {
+                text: root.karaokeCheckBusy ? i18n("Checking…") : i18n("Test Karaoke Setup")
+                icon.name: "system-run"
+                enabled: !root.karaokeCheckBusy
+                onClicked: root.testKaraokeSetup()
+            }
+
+            Label {
+                text: root.karaokeCheckState
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+                opacity: 0.85
+            }
         }
 
         Label {

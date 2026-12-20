@@ -109,6 +109,15 @@ class StoreTests(unittest.TestCase):
         self.assertIn("spotify:1lbgzcPf6wgB4Z5Iz2qE8x", index)
         self.assertIn("ryan gosling|city of stars", index)
 
+    def test_translation_and_roman_survive_save_and_lookup(self):
+        lines = full_lyrics()
+        lines[1]["translation"] = "translated line"
+        lines[1]["roman"] = "romanized line"
+        store.save(self.dir, lines, title="Song", artist="Artist", duration_ms=150000)
+        got = store.lookup(self.dir, "Song", "Artist")["lines"]
+        self.assertEqual(got[1].get("translation"), "translated line")
+        self.assertEqual(got[1].get("roman"), "romanized line")
+
     def test_lookup_spotify_direct_and_mpris_metadata(self):
         lines = full_lyrics()
         store.save(self.dir, lines, title='City Of Stars - From "La La Land" Soundtrack', artist="Ryan Gosling",

@@ -72,6 +72,18 @@ class VocalsTests(unittest.TestCase):
         self.assertTrue(lines[2].get("opposite"))   # the second singer sits on the right
         self.assertFalse(lines[3].get("opposite"))  # group lines stay left
 
+    def test_ttml_translation_and_roman_preserved(self):
+        ttml = self.TTML.replace(
+            '<span ttm:role="x-bg"><span begin="2.2" end="2.6">(You)</span></span>',
+            '<span ttm:role="x-roman"><span begin="1.0" end="2.5">ai niisu yuu</span></span>'
+            '<span ttm:role="x-translation"><span begin="1.0" end="2.5">I want you</span></span>'
+            '<span ttm:role="x-bg"><span begin="2.2" end="2.6">(You)</span></span>')
+        lines = fetch.parse_ttml(ttml)
+        self.assertEqual(lines[1]["line"], "I need you")
+        self.assertEqual(lines[1].get("roman"), "ai niisu yuu")
+        self.assertEqual(lines[1].get("translation"), "I want you")
+        self.assertNotIn("roman", lines[2])
+
     def test_lyricsplus_background_vocals(self):
         data = {"type": "Word", "metadata": {"agents": {"v1": {"type": "person", "alias": "v1"}}}, "lyrics": [
             {"time": 1000, "text": "Back to you (back)", "element": {"singer": "v1"}, "syllabus": [

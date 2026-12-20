@@ -72,6 +72,9 @@ Item {
     // Per-stem RMS levels delayed by karaokeDelayMs to align visuals with speaker output.
     property var stemEnergy: ({ "vocals": 0, "drums": 0, "bass": 0, "other": 0, "guitar": 0, "piano": 0 })
     property var _stemEnergyQueue: []
+    // Pitch points from the vocals stem, scheduled (+karaokeDelayMs) to when heard.
+    property var pitchPoints: []
+    property var _pitchQueue: []
     readonly property bool stemsAvailable: karaokeState === "running"
         && karaokeEngineName.indexOf("demucs") === 0
     property int karaokePid: 0
@@ -365,6 +368,8 @@ Item {
                 text: lineText,
                 tokens: tokens,
                 bgTokens: bgTokens,
+                translation: String(item.translation || ""),
+                roman: String(item.roman || ""),
                 // Duets: the second singer's lines sit on the right
                 opposite: Boolean(item.opposite)
             });
@@ -972,6 +977,11 @@ Item {
                 root.enqueueStemEnergy(msg);
             }
             break;
+        case "pitch_frames":
+            if (webSocket === root.karaokeSocket) {
+                root.enqueuePitchFrames(msg);
+            }
+            break;
         }
         root.connected = root.mprisSocket !== null || root.spotifySocket !== null;
     }
@@ -1104,6 +1114,20 @@ Item {
     onKaraokePythonChanged: if (karaokeWanted) restartLater(karaokeTimer, 300)
     onKaraokeEngineChanged: if (karaokeWanted) restartLater(karaokeTimer, 300)
 
+    // PipeWire stream-name hint for the daemon's --match, from the active player.
+    function karaokeMatchArgs() {
+        const p = String((root.mprisState && root.mprisState.player) || "").toLowerCase();
+        const table = [["spotifast", "spotify"], ["spotify", "spotify"], ["brave", "brave"],
+                       ["chrom", "chromium"], ["firefox", "firefox"], ["mpv", "mpv"],
+                       ["vlc", "vlc"], ["youtube", "youtube"]];
+        for (let i = 0; i < table.length; i++) {
+            if (p.indexOf(table[i][0]) >= 0) {
+                return " --match " + shellQuote(table[i][1]);
+            }
+        }
+        return "";
+    }
+
     function startKaraoke() {
         if (karaokeStopTimer.running) {
             return; // previous daemon is fading out; finishKaraokeStop() will relaunch
@@ -1124,7 +1148,10 @@ Item {
         const args = " " + shellQuote(karaokeScriptPath) + " " + shellQuote(root.serverUrl)
             + " --engine " + shellQuote(root.karaokeEngine)
             // The 6-stem model passes slower (~285 ms); 500 ms blocks keep it realtime.
-            + (root.karaokeEngine === "demucs6" ? " --block-ms 500" : "");
+            + (root.karaokeEngine === "demucs6" ? " --block-ms 500" : "")
+            // Follow the active player's PipeWire stream (YouTube in a browser, mpv, ...),
+            // not just Spotify-named streams.
+            + (root.karaokeMatchArgs());
         const launch = py === "" ? "python3" + args
             : "if [ -x " + shellQuote(py) + " ]; then " + shellQuote(py) + args
               + "; else python3" + args + " --fallback; fi";
@@ -1209,7 +1236,9 @@ Item {
             return false;
         }
         const now = nowMs !== undefined ? nowMs : Date.now();
-        const delay = root.karaokeDelayMs > 0 ? root.karaokeDelayMs : 800;
+        // Writer-synced telemetry is only ~OUT_MS (70 ms) ahead of the speakers now,
+        // unlike the old engine-side levels that were a full pipeline delay early.
+        const delay = 70;
         let latest = null;
         while (q.length > 0 && now - q[0].t >= delay) {
             latest = q.shift();
@@ -1227,7 +1256,54 @@ Item {
 
     function clearStemEnergy() {
         root._stemEnergyQueue.length = 0;
+        root._pitchQueue.length = 0;
+        root.pitchPoints = [];
         root.stemEnergy = { "vocals": 0, "drums": 0, "bass": 0, "other": 0, "guitar": 0, "piano": 0 };
+    }
+
+    function enqueuePitchFrames(msg) {
+        if (!msg.frames || !msg.frames.length) {
+            return;
+        }
+        const base = Date.now() + (root.karaokeDelayMs > 0 ? root.karaokeDelayMs : 800);
+        const q = root._pitchQueue;
+        for (let i = 0; i < msg.frames.length; i++) {
+            const f = msg.frames[i];
+            if (!f || f.length < 4) {
+                continue;
+            }
+            q.push({
+                at: base + (Number(f[0]) || 0),
+                midi: Number(f[1]) || 0,
+                conf: Math.max(0, Math.min(1, Number(f[2]) || 0)),
+                rms: Math.max(0, Number(f[3]) || 0)
+            });
+        }
+        if (q.length > 600) {
+            q.splice(0, q.length - 600);
+        }
+    }
+
+    function flushPitchQueue(nowMs) {
+        const q = root._pitchQueue;
+        if (!q || q.length === 0) {
+            if (root.pitchPoints.length > 0) {
+                root.pitchPoints = [];
+            }
+            return false;
+        }
+        const now = nowMs !== undefined ? nowMs : Date.now();
+        while (q.length > 0 && q[0].at < now - 1500) {
+            q.shift();
+        }
+        const win = [];
+        for (let i = 0; i < q.length; i++) {
+            if (q[i].at <= now + 1200) {
+                win.push(q[i]);
+            }
+        }
+        root.pitchPoints = win;
+        return win.length > 0;
     }
 
     function sendStemGains() {
@@ -1600,13 +1676,21 @@ Item {
         }
     }
 
-    // Pop delayed stem_energy telemetry once it reaches speaker output (karaokeDelayMs).
+    // Pop writer-synced stem telemetry (70 ms ahead of speakers) into stemEnergy.
     Timer {
         id: stemEnergyTimer
         interval: 50
         repeat: true
         running: root.stemsAvailable && !root.stopping
         onTriggered: root.flushStemEnergyQueue()
+    }
+
+    Timer {
+        id: pitchTimer
+        interval: 50
+        repeat: true
+        running: root.stemsAvailable && !root.stopping
+        onTriggered: root.flushPitchQueue()
     }
 
     // Only active when karaoke is running center-cancel because of a fallback: the

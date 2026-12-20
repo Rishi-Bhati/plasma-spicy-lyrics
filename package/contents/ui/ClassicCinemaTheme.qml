@@ -11,6 +11,7 @@ Item {
 
     required property var backend
     property bool controlsActive: true
+    property bool showTranslation: true
     property bool inInterlude: false
     property bool autoFollow: true
 
@@ -591,11 +592,14 @@ Item {
                         readonly property bool hovered: cinemaLineMouse.containsMouse
                         readonly property bool hasWords: line.tokens && line.tokens.length > 0
                         readonly property bool hasBg: hasWords && line.bgTokens && line.bgTokens.length > 0
+                        readonly property bool hasTrans: hasWords && root.showTranslation && !!(line.roman || line.translation)
+                        readonly property string transText: line.roman || line.translation || ""
                         readonly property bool opposite: !!line.opposite
                         // In a duet both sides keep clear of the other: lines use 85% of the width
                         readonly property real textWidth: (parent ? cinemaLyricsList.width : 0) * (root.hasDuet ? 0.85 : 1) - 12
                         readonly property real bodyHeight: (hasWords ? cinemaLineContent.contentHeight : 0)
                             + (hasBg ? bgLine.contentHeight + Math.round(root.lyricFontSize * 0.08) : 0)
+                            + (hasTrans ? transLine.implicitHeight + Math.round(root.lyricFontSize * 0.08) : 0)
                             + gapDots.height
 
                         // Spicy Lyrics look: the sung line is crisp and bright; the others fade and
@@ -725,6 +729,26 @@ Item {
                                 motion: 0.8
                             }
 
+                            // Translation / romanization sub-line (from TTML x-translation/x-roman)
+                            Text {
+                                id: transLine
+                                visible: cinemaLineDelegate.hasTrans
+                                x: cinemaLineContent.x
+                                y: cinemaLineContent.contentHeight
+                                    + (cinemaLineDelegate.hasBg
+                                        ? bgLine.contentHeight + Math.round(root.lyricFontSize * 0.16)
+                                        : Math.round(root.lyricFontSize * 0.08))
+                                width: cinemaLineDelegate.textWidth
+                                horizontalAlignment: cinemaLineDelegate.opposite ? Text.AlignRight : Text.AlignLeft
+                                wrapMode: Text.WordWrap
+                                text: cinemaLineDelegate.transText
+                                color: Qt.rgba(1, 1, 1, 0.55)
+                                font.family: root.uiFont
+                                font.pixelSize: Math.round(root.lyricFontSize * 0.5)
+                                font.weight: Font.Medium
+                                font.italic: true
+                            }
+
                             // Interlude dots: open up while the music plays on, fill one by one
                             // across the gap, and breathe gently.
                             Item {
@@ -789,6 +813,18 @@ Item {
                         }
                     }
                 }
+            }
+
+            // Lookahead vocal melody ribbon (future pitch preview from the separated vocals stem)
+            VocalRibbon {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 84
+                width: parent.width * 0.92
+                height: 110
+                visible: root.stemsActive && (root.backend.pitchPoints || []).length > 1
+                points: root.backend.pitchPoints || []
+                lineColor: Qt.rgba(1, 1, 1, 1)
             }
 
             // Instrumental interlude breathing dots

@@ -225,7 +225,7 @@ class TransitionMixerTests(unittest.TestCase):
 
         # Wet audio: 32 leading lookahead zeros (should be skipped) + 128 frames of value 2.0.
         m.push_wet(self._const(32, 0.0) + self._const(128, 2.0))
-        self.assertEqual(len(m.wet_fifo) // karaoke.FRAME_BYTES, 128)
+        self.assertEqual(m.wet_frames, 128)
         m.push_dry(self._const(128, 1.0))
 
         # Next 2 chunks hit target -> dip_out: dry fades smoothly from 1.0 to ~0.0 with ZERO wet overlap.
@@ -233,7 +233,7 @@ class TransitionMixerTests(unittest.TestCase):
         self.assertFalse(ready1)
         self.assertIsNone(level1)
         self.assertEqual(m.mode, "dip_out")
-        self.assertEqual(len(m.wet_fifo) // karaoke.FRAME_BYTES, 128)  # wet untouched during dip_out
+        self.assertEqual(m.wet_frames, 128)  # wet untouched during dip_out
         a1 = self._arr(out1)
         self.assertAlmostEqual(float(a1[0, 0]), 1.0, places=3)
         self.assertLess(float(a1[-1, 0]), float(a1[0, 0]))
@@ -243,7 +243,7 @@ class TransitionMixerTests(unittest.TestCase):
         self.assertIsNone(level2)
         self.assertEqual(m.mode, "dip_in")
         self.assertEqual(len(m.dry_fifo), 0)
-        self.assertEqual(len(m.wet_fifo) // karaoke.FRAME_BYTES, 128)  # still untouched until dip_in
+        self.assertEqual(m.wet_frames, 128)  # still untouched until dip_in
         a2 = self._arr(out2)
         self.assertLess(float(a2[-1, 0]), 0.05)
 
@@ -342,6 +342,154 @@ class TransitionMixerTests(unittest.TestCase):
         d, _, _ = m.next_chunk()
         self.assertEqual(d, b"")
         self.assertEqual(m.mode, "done")
+
+    def test_stem_block_full_mix_is_bit_exact_and_gain_ramps_smoothly(self):
+        np = self.np
+        sources = ("vocals", "drums", "bass", "other")
+        vocals = np.full((128, 2), 0.5, dtype=np.float32)
+        drums = np.full((128, 2), 0.25, dtype=np.float32)
+        bass = np.full((128, 2), 0.125, dtype=np.float32)
+        other = np.full((128, 2), 0.0625, dtype=np.float32)
+        part = vocals + drums + bass + other
+        # Slightly perturb part so bit-exact pass-through differs from summed stems.
+        part = part + np.float32(1e-6)
+        stems = {"vocals": vocals, "drums": drums, "bass": bass, "other": other}
+        levels = [{"vocals": 0.5, "drums": 0.25, "bass": 0.125, "other": 0.0625},
+                  {"vocals": 0.4, "drums": 0.3, "bass": 0.1, "other": 0.05}]
+        all_one = {s: 1.0 for s in sources}
+        m = karaoke.TransitionMixer(chunk=64, target=64, lookahead=0, np_mod=np,
+                                    dip_out=0, dip_in=0, ramp_in=0,
+                                    sources=sources, initial_gains=all_one)
+        m.push_wet_block(karaoke.StemBlock(part, stems, levels, subblock=64))
+
+        # All gains 1.0 -> bit-exact pass-through of part + exact first sub-block env.
+        out1, ready1, _ = m.next_chunk(all_one)
+        self.assertTrue(ready1)
+        self.assertEqual(m.last_env, levels[0])
+        self.assertTrue(np.array_equal(self._arr(out1), part[:64]))
+
+        # Change vocals gain 1.0 -> 0.0 across next chunk -> smooth linear ramp.
+        karaoke_gains = dict(all_one, vocals=0.0)
+        out2, _, _ = m.next_chunk(karaoke_gains)
+        self.assertEqual(m.last_env, levels[1])
+        a2 = self._arr(out2)
+        self.assertAlmostEqual(float(a2[0, 0]), float(part[64, 0] - 0.5 / 64.0), places=5)
+        self.assertAlmostEqual(float(a2[-1, 0]), float(part[127, 0] - 0.5), places=5)
+        self.assertGreater(float(a2[0, 0]), float(a2[-1, 0]))
+
+    def test_stem_block_lookahead_skip_and_boundary_crossing_env(self):
+        np = self.np
+        sources = ("vocals", "drums")
+        part1 = np.full((100, 2), 1.0, dtype=np.float32)
+        stems1 = {"vocals": np.full((100, 2), 0.2, dtype=np.float32),
+                  "drums": np.full((100, 2), 0.8, dtype=np.float32)}
+        levels1 = [{"vocals": 0.2, "drums": 0.8}, {"vocals": 0.4, "drums": 0.6}]  # subblock=64
+        part2 = np.full((100, 2), 2.0, dtype=np.float32)
+        stems2 = {"vocals": np.full((100, 2), 0.5, dtype=np.float32),
+                  "drums": np.full((100, 2), 1.5, dtype=np.float32)}
+        levels2 = [{"vocals": 0.6, "drums": 0.4}, {"vocals": 0.8, "drums": 0.2}]
+
+        ring = karaoke.StemRing(sources=sources, max_frames=200, np_mod=np)
+        ring.push(part1, stems1, levels1, subblock=64, skip=64)  # leaves 36 frames of levels1[1]
+        ring.push(part2, stems2, levels2, subblock=64, skip=0)   # 100 frames
+        self.assertEqual(ring.total_frames, 136)
+
+        p, s, env = ring.pop_chunk(64)
+        self.assertEqual(p.shape, (64, 2))
+        self.assertAlmostEqual(float(p[0, 0]), 1.0, places=5)
+        self.assertAlmostEqual(float(p[36, 0]), 2.0, places=5)
+        self.assertAlmostEqual(float(s["drums"][0, 0]), 0.8, places=5)
+        self.assertAlmostEqual(float(s["drums"][36, 0]), 1.5, places=5)
+        expected_voc = (36 * 0.4**2 + 28 * 0.6**2) / 64.0
+        self.assertAlmostEqual(env["vocals"], expected_voc ** 0.5, places=4)
+
+    def test_stem_ring_bounds_memory_by_dropping_oldest(self):
+        np = self.np
+        ring = karaoke.StemRing(sources=("vocals",), max_frames=128, np_mod=np)
+        for i in range(4):
+            p = np.full((64, 2), float(i + 1), dtype=np.float32)
+            ring.push(p, {"vocals": p.copy()})
+        self.assertEqual(ring.total_frames, 128)
+        self.assertEqual(ring.dropped_frames, 128)
+        p, _, _ = ring.pop_chunk(64)
+        self.assertAlmostEqual(float(p[0, 0]), 3.0, places=5)
+
+    def test_stem_block_silence_plays_part_without_stems(self):
+        np = self.np
+        part = np.full((64, 2), 0.0, dtype=np.float32)
+        levels = [{"vocals": 0.0, "drums": 0.0}]
+        m = karaoke.TransitionMixer(chunk=64, target=64, lookahead=0, np_mod=np,
+                                    dip_out=0, dip_in=0, ramp_in=0,
+                                    sources=("vocals", "drums"))
+        m.push_wet_block(karaoke.StemBlock(part, None, levels, subblock=64))
+        out, ready, _ = m.next_chunk({"vocals": 0.0, "drums": 1.0})
+        self.assertTrue(ready)
+        self.assertEqual(m.last_env, levels[0])
+        self.assertTrue(np.allclose(self._arr(out), 0.0))
+
+
+class PitchTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        self.np = np
+
+    def _sine(self, freq, frames, rate=karaoke.RATE, amp=0.5):
+        t = self.np.arange(frames, dtype=self.np.float32) / float(rate)
+        return (amp * self.np.sin(2.0 * self.np.pi * freq * t)).astype(self.np.float32)
+
+    def test_220hz_sine_high_confidence_and_accurate(self):
+        sig = self._sine(220.0, 4096)
+        freq, conf = karaoke.estimate_pitch(sig, karaoke.RATE)
+        self.assertGreater(conf, 0.9)
+        self.assertAlmostEqual(freq, 220.0, delta=2.0)
+
+    def test_440hz_and_110hz_sines(self):
+        for target in (110.0, 440.0, 659.25):
+            sig = self._sine(target, 4096)
+            freq, conf = karaoke.estimate_pitch(sig, karaoke.RATE)
+            self.assertGreater(conf, 0.9, msg=f"low conf for {target} Hz")
+            self.assertAlmostEqual(freq, target, delta=target * 0.015, msg=f"wrong freq for {target} Hz")
+
+    def test_silence_returns_zero_confidence(self):
+        sig = self.np.zeros(4096, dtype=self.np.float32)
+        freq, conf = karaoke.estimate_pitch(sig, karaoke.RATE)
+        self.assertEqual(freq, 0.0)
+        self.assertEqual(conf, 0.0)
+
+    def test_noise_has_low_confidence(self):
+        rng = self.np.random.default_rng(42)
+        sig = (rng.standard_normal(4096) * 0.2).astype(self.np.float32)
+        _, conf = karaoke.estimate_pitch(sig, karaoke.RATE)
+        self.assertLess(conf, 0.5)
+
+    def test_short_input_returns_zero_confidence(self):
+        freq, conf = karaoke.estimate_pitch(self.np.ones(8, dtype=self.np.float32), karaoke.RATE)
+        self.assertEqual(freq, 0.0)
+        self.assertEqual(conf, 0.0)
+
+    def test_extract_pitch_frames_skips_silence_and_tracks_20ms_hops(self):
+        import time
+        block = int(karaoke.RATE * 0.25)
+        silent = self.np.zeros(block, dtype=self.np.float32)
+        frames, tail = karaoke.extract_pitch_frames(silent, karaoke.RATE)
+        self.assertEqual(frames, [])
+
+        sig = self._sine(220.0, block, amp=0.3)
+        t0 = time.monotonic()
+        frames, tail = karaoke.extract_pitch_frames(sig, karaoke.RATE, prev_tail=tail)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.assertGreaterEqual(len(frames), 10)
+        self.assertLess(elapsed_ms, 100.0)  # generous CI ceiling; typical is <3 ms
+        # MIDI 57 = A3 (220 Hz). Skip the very first frame (half-padded with previous silence).
+        for offset_ms, midi, conf, rms in frames[1:]:
+            self.assertGreaterEqual(offset_ms, 0.0)
+            self.assertLess(offset_ms, 250.0)
+            self.assertAlmostEqual(midi, 57.0, delta=0.25)
+            self.assertGreater(conf, 0.9)
+            self.assertGreater(rms, karaoke.PITCH_RMS_THRESHOLD)
 
 
 class FallbackFlagTests(unittest.TestCase):
