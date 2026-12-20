@@ -45,6 +45,17 @@ Item {
     property real turned: 0
     property double turnedAt: 0
 
+    // Subtle live stem reactivity (inactive / zero when Demucs stems are off or absent).
+    readonly property bool stemsActive: Boolean(root.backend && root.backend.stemsAvailable)
+    readonly property real targetBassEnergy: (stemsActive && root.backend.stemEnergy)
+        ? Math.max(0, Number(root.backend.stemEnergy.bass) || 0) : 0
+    readonly property real targetVocalEnergy: (stemsActive && root.backend.stemEnergy)
+        ? Math.max(0, Number(root.backend.stemEnergy.vocals) || 0) : 0
+    property real smoothBass: targetBassEnergy
+    property real smoothVocal: targetVocalEnergy
+    Behavior on smoothBass { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+    Behavior on smoothVocal { NumberAnimation { duration: 130; easing.type: Easing.OutCubic } }
+
     function scrollToActive() {
         if (!autoFollow || backend.lines.length === 0) {
             return;
@@ -172,6 +183,8 @@ Item {
             x: (ambientBackdrop.width - width) / 2 + ambientBackdrop.width * dx
             y: (ambientBackdrop.height - height) / 2 + ambientBackdrop.height * dy
             rotation: root.turned / secondsPerTurn * 360
+            // Subtle bass breathing, strictly capped at +4%.
+            scale: 1.0 + Math.min(0.04, Math.max(0, root.smoothBass) * 0.22)
             visible: ambientBackdrop.hasArt
             Behavior on opacity { NumberAnimation { duration: 900 } }
         }
@@ -674,7 +687,9 @@ Item {
                                 prepared: cinemaLineDelegate.dist <= 1
                                 glowLevel: cinemaLineDelegate.isActive ? 1.0 : 0.0
                                 Behavior on glowLevel { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
-                                glowStrength: 0.6
+                                glowStrength: (cinemaLineDelegate.isActive && root.stemsActive)
+                                    ? (0.45 + Math.min(0.45, Math.max(0, root.smoothVocal) * 2.2))
+                                    : 0.6
                                 sungGlow: 0.2
                                 glowRadius: Math.round(root.lyricFontSize * 0.22)
                             }

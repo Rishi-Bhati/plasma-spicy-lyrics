@@ -412,5 +412,44 @@ class WarmupTests(unittest.TestCase):
         self.assertTrue(eng.slow_fallback)
 
 
+class StemMixTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        self.np = np
+        # Normalised stems as the model emits them; part is their denormalised sum.
+        raw = {
+            "vocals": np.full((2, 4), 0.5),
+            "drums": np.full((2, 4), 0.25),
+            "bass": np.full((2, 4), 0.125),
+            "other": np.full((2, 4), 0.0625),
+        }
+        self.raw = raw
+        self.denorm = {k: v * 2.0 + 0.01 for k, v in raw.items()}
+        self.part = sum(self.denorm.values())
+
+    def mix(self, gains):
+        return karaoke.mix_with_gains(self.part.copy(), self.raw, gains, std=2.0, mean=0.01)
+
+    def test_full_mix_is_lossless(self):
+        out = karaoke.mix_with_gains(self.part.copy(), self.raw,
+                                     {n: 1.0 for n in karaoke.STEM_NAMES}, 2.0, 0.01)
+        self.assertTrue(self.np.allclose(out, self.part))
+
+    def test_karaoke_default_removes_vocals(self):
+        out = self.mix(dict(karaoke.DEFAULT_GAINS))
+        self.assertTrue(self.np.allclose(out, self.part - self.denorm["vocals"]))
+
+    def test_acapella_keeps_only_vocals(self):
+        out = self.mix({"vocals": 1.0, "drums": 0.0, "bass": 0.0, "other": 0.0})
+        self.assertTrue(self.np.allclose(out, self.denorm["vocals"]))
+
+    def test_drums_only(self):
+        out = self.mix({"vocals": 0.0, "drums": 1.0, "bass": 0.0, "other": 0.0})
+        self.assertTrue(self.np.allclose(out, self.denorm["drums"]))
+
+
 if __name__ == "__main__":
     unittest.main()

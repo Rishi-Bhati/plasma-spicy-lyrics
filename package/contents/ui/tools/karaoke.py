@@ -398,6 +398,24 @@ class CenterEngine:
         return out
 
 
+STEM_NAMES = ("vocals", "drums", "bass", "other")
+DEFAULT_GAINS = {"vocals": 0.0, "drums": 1.0, "bass": 1.0, "other": 1.0}  # karaoke
+
+
+def mix_with_gains(part, stems, gains, std, mean):
+    """Live stem mix: start from the exact mix and add (gain-1) of each stem.
+
+    All gains at 1.0 returns `part` untouched (lossless). Vocals at 0 is exactly
+    karaoke (part - vocals); muting everything else approximates acapella.
+    Works on torch tensors (in the engine) and numpy arrays (in tests)."""
+    out = part
+    for name, stem in stems.items():
+        g = gains.get(name, 1.0)
+        if g != 1.0:
+            out = out + (g - 1.0) * (stem * std + mean)
+    return out
+
+
 class DemucsEngine:
     lookahead = LOOKAHEAD
 
@@ -411,12 +429,15 @@ class DemucsEngine:
         model = getattr(model, "models", [model])[0]  # one model, not a bag
         self.model = model.to(device).eval()
         self.device = device
-        self.vocals = list(model.sources).index("vocals")
+        self.sources = list(model.sources)
+        self.vocals = self.sources.index("vocals")
         self.length = int(float(model.segment) * RATE)  # 7.8 s
         self.block = block
         self.ring = torch.zeros(CHANNELS, self.length, device=device)
         self.name = "demucs-" + str(device).split(":")[0]
         self.passMs = 0.0
+        self.gains = dict(DEFAULT_GAINS)      # live-mutable from the widget
+        self.stem_levels = {n: 0.0 for n in STEM_NAMES}
 
     def process(self, mix):
         torch = self.torch
@@ -430,12 +451,17 @@ class DemucsEngine:
         std = ref.std()
         if float(std) < 1e-5:  # silence (paused): nothing to take out
             out = part
+            for n in self.stem_levels:
+                self.stem_levels[n] = 0.0
         else:
             mean = ref.mean()
             with torch.inference_mode():
-                sep = self.model(((self.ring - mean) / std)[None])[0, self.vocals]
-            vocals = sep[:, lo:hi] * std + mean
-            out = part - vocals
+                sep = self.model(((self.ring - mean) / std)[None])[0]
+            stems = {name: sep[i][:, lo:hi] for i, name in enumerate(self.sources)}
+            for n, s in stems.items():
+                if n in self.stem_levels:
+                    self.stem_levels[n] = float(torch.sqrt(((s * std) ** 2).mean()))
+            out = mix_with_gains(part, stems, self.gains, std, mean)
         res = out.T.contiguous().cpu().numpy()
         ms = (time.monotonic() - t0) * 1000
         self.lastMs = ms
@@ -851,6 +877,7 @@ def main():
 
     ws = None
     ws_lock = threading.Lock()
+    stem_state = {"gains": dict(DEFAULT_GAINS), "engine": None}
     if args.url:
         from wsClient import SimpleWS
         ws = SimpleWS(args.url, g_stop.is_set)
@@ -862,9 +889,17 @@ def main():
                 while not g_stop.is_set():
                     for raw in ws.poll_messages(0.5):
                         try:
-                            if json.loads(raw).get("type") == "stop":
+                            msg = json.loads(raw)
+                            if msg.get("type") == "stop":
                                 g_stop.set()
                                 return
+                            if msg.get("type") == "stems" and isinstance(msg.get("gains"), dict):
+                                for name, val in msg["gains"].items():
+                                    if name in STEM_NAMES:
+                                        try:
+                                            stem_state["gains"][name] = max(0.0, min(2.0, float(val)))
+                                        except (TypeError, ValueError):
+                                            pass
                         except (ValueError, AttributeError):
                             pass
             except Exception:  # noqa: BLE001
@@ -888,6 +923,23 @@ def main():
     try:
         send("loading", engine=args.engine)
         engine = make_engine(args.engine, args.block_ms)
+        stem_state["engine"] = engine
+        if isinstance(engine, DemucsEngine):
+            engine.gains = stem_state["gains"]  # shared dict: widget gains apply live
+        if ws and isinstance(engine, DemucsEngine):
+            def stem_telemetry():
+                while not g_stop.is_set():
+                    levels = engine.stem_levels
+                    try:
+                        with ws_lock:
+                            ws.send_text(json.dumps(
+                                {"type": "stem_energy",
+                                 **{n: round(float(levels.get(n, 0.0)), 4) for n in STEM_NAMES}}))
+                    except Exception:  # noqa: BLE001
+                        g_stop.set()
+                        return
+                    g_stop.wait(0.1)
+            threading.Thread(target=stem_telemetry, daemon=True).start()
         if g_stop.is_set():
             return 0
         output = router.setup_sink(lambda: send("waiting", engine=engine.name,

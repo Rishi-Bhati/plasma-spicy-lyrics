@@ -66,6 +66,13 @@ Item {
     property string karaokeEngineName: ""    // demucs-cuda | demucs-cpu | center
     property string karaokeMessage: ""
     property int karaokeDelayMs: 0
+    // Live stem gains for the Cinema stem deck (vocals 0 = karaoke, the daemon default).
+    property var stemGains: ({ "vocals": 0, "drums": 1, "bass": 1, "other": 1 })
+    // Per-stem RMS levels delayed by karaokeDelayMs to align visuals with speaker output.
+    property var stemEnergy: ({ "vocals": 0, "drums": 0, "bass": 0, "other": 0 })
+    property var _stemEnergyQueue: []
+    readonly property bool stemsAvailable: karaokeState === "running"
+        && karaokeEngineName.indexOf("demucs") === 0
     property int karaokePid: 0
     property string karaokeCmd: ""
     property bool karaokeUsedFallback: false
@@ -959,6 +966,11 @@ Item {
                 handleKaraoke(msg);
             }
             break;
+        case "stem_energy":
+            if (webSocket === root.karaokeSocket) {
+                root.enqueueStemEnergy(msg);
+            }
+            break;
         }
         root.connected = root.mprisSocket !== null || root.spotifySocket !== null;
     }
@@ -1147,6 +1159,7 @@ Item {
         root.karaokeEngineName = "";
         root.karaokeUsedFallback = false;
         root.karaokeProbeCmd = "";
+        root.clearStemEnergy();
     }
 
     function finishKaraokeStop() {
@@ -1161,12 +1174,86 @@ Item {
         root.karaokeEngineName = "";
         root.karaokeUsedFallback = false;
         root.karaokeProbeCmd = "";
+        root.clearStemEnergy();
         if (root.karaokeState !== "error") {
             root.karaokeState = "off";
         }
         if (wasStopping && root.karaokeWanted && !root.stopping) {
             startKaraoke();
         }
+    }
+
+    function enqueueStemEnergy(msg) {
+        const q = root._stemEnergyQueue;
+        q.push({
+            t: Date.now(),
+            vocals: Math.max(0, Number(msg.vocals) || 0),
+            drums: Math.max(0, Number(msg.drums) || 0),
+            bass: Math.max(0, Number(msg.bass) || 0),
+            other: Math.max(0, Number(msg.other) || 0)
+        });
+        // Safety cap (10 Hz * 12 s) in case samples arrive while timer is stopped.
+        if (q.length > 120) {
+            q.splice(0, q.length - 120);
+        }
+    }
+
+    function flushStemEnergyQueue(nowMs) {
+        const q = root._stemEnergyQueue;
+        if (!q || q.length === 0) {
+            return false;
+        }
+        const now = nowMs !== undefined ? nowMs : Date.now();
+        const delay = root.karaokeDelayMs > 0 ? root.karaokeDelayMs : 800;
+        let latest = null;
+        while (q.length > 0 && now - q[0].t >= delay) {
+            latest = q.shift();
+        }
+        if (latest !== null) {
+            root.stemEnergy = {
+                "vocals": latest.vocals, "drums": latest.drums,
+                "bass": latest.bass, "other": latest.other
+            };
+            return true;
+        }
+        return false;
+    }
+
+    function clearStemEnergy() {
+        root._stemEnergyQueue.length = 0;
+        root.stemEnergy = { "vocals": 0, "drums": 0, "bass": 0, "other": 0 };
+    }
+
+    function sendStemGains() {
+        if (root.karaokeSocket && root.karaokeSocket.status === WebSocket.Open) {
+            root.karaokeSocket.sendTextMessage(JSON.stringify({ type: "stems", gains: root.stemGains }));
+        }
+    }
+
+    function setStemGain(name, value) {
+        const g = { "vocals": root.stemGains.vocals, "drums": root.stemGains.drums,
+                    "bass": root.stemGains.bass, "other": root.stemGains.other };
+        g[name] = Math.max(0, Math.min(2, Number(value) || 0));
+        root.stemGains = g;
+        root.sendStemGains();
+    }
+
+    function setStemPreset(preset) {
+        const presets = {
+            "full":     { "vocals": 1, "drums": 1, "bass": 1, "other": 1 },
+            "karaoke":  { "vocals": 0, "drums": 1, "bass": 1, "other": 1 },
+            "acapella": { "vocals": 1, "drums": 0, "bass": 0, "other": 0 },
+            "drums":    { "vocals": 0, "drums": 1, "bass": 0, "other": 0 },
+            "bass":     { "vocals": 0, "drums": 0, "bass": 1, "other": 0 }
+        };
+        if (presets[preset]) {
+            root.stemGains = presets[preset];
+            root.sendStemGains();
+        }
+    }
+
+    function toggleStem(name) {
+        root.setStemGain(name, root.stemGains[name] > 0 ? 0 : 1);
     }
 
     function handleKaraoke(msg) {
@@ -1178,9 +1265,14 @@ Item {
             root.karaokeEngineName = String(msg.engine);
             if (root.karaokeEngineName.indexOf("demucs") === 0) {
                 root.karaokeRechecks = 0;
+            } else {
+                root.clearStemEnergy();
             }
         }
         if (state === "running") {
+            if (root.karaokeState !== "running") {
+                root.sendStemGains(); // a fresh daemon starts from karaoke defaults
+            }
             // The measured delay wobbles by a few ms; only follow real changes.
             const ms = Math.round(Number(msg.delayMs) || 0);
             if (root.karaokeState !== "running" || Math.abs(ms - root.karaokeDelayMs) >= 15) {
@@ -1189,6 +1281,7 @@ Item {
         }
         if (state === "error") {
             root.karaokeMessage = String(msg.message || "");
+            root.clearStemEnergy();
         }
         if (state === "stopped") {
             finishKaraokeStop();
@@ -1496,6 +1589,15 @@ Item {
         }
     }
 
+    // Pop delayed stem_energy telemetry once it reaches speaker output (karaokeDelayMs).
+    Timer {
+        id: stemEnergyTimer
+        interval: 50
+        repeat: true
+        running: root.stemsAvailable && !root.stopping
+        onTriggered: root.flushStemEnergyQueue()
+    }
+
     // Only active when karaoke is running center-cancel because of a fallback: the
     // configured Python was missing at launch (e.g. drive unmounted), or the GPU warmup
     // measured slow on a cold GPU and auto mode gave up. Rechecks every 15 s and
@@ -1551,6 +1653,7 @@ Item {
             root.karaokePid = 0;
             if (root.karaokeState !== "error") {
                 root.karaokeState = "error";
+                root.clearStemEnergy();
                 const lines = String(stderr || "").trim().split("\n");
                 root.karaokeMessage = exitCode === 127
                     ? "Karaoke Python not found: " + (root.karaokePython.trim() || "python3")

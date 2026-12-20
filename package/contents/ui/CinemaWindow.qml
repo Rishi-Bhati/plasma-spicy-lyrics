@@ -172,6 +172,43 @@ Window {
         return lightBackdrop ? Qt.rgba(0, 0, 0, alpha * 0.8) : Qt.rgba(1, 1, 1, alpha);
     }
 
+    readonly property bool stemsAvailable: Boolean(win.backend && win.backend.stemsAvailable)
+    property int stemDeckActiveDrags: 0
+    readonly property var stemDefs: [
+        { key: "vocals", label: i18n("Vocals"), hotkey: "1" },
+        { key: "drums", label: i18n("Drums"), hotkey: "2" },
+        { key: "bass", label: i18n("Bass"), hotkey: "3" },
+        { key: "other", label: i18n("Other"), hotkey: "4" }
+    ]
+    readonly property var stemPresets: [
+        { id: "full", label: i18n("Full Mix"), gains: { vocals: 1, drums: 1, bass: 1, other: 1 } },
+        { id: "karaoke", label: i18n("Karaoke"), gains: { vocals: 0, drums: 1, bass: 1, other: 1 } },
+        { id: "acapella", label: i18n("Acapella"), gains: { vocals: 1, drums: 0, bass: 0, other: 0 } },
+        { id: "drums", label: i18n("Drums Only"), gains: { vocals: 0, drums: 1, bass: 0, other: 0 } },
+        { id: "bass", label: i18n("Bass Only"), gains: { vocals: 0, drums: 0, bass: 1, other: 0 } }
+    ]
+
+    function stemGain(key) {
+        if (win.backend && win.backend.stemGains && win.backend.stemGains[key] !== undefined) {
+            return Math.max(0, Math.min(2, Number(win.backend.stemGains[key]) || 0));
+        }
+        return key === "vocals" ? 0 : 1;
+    }
+
+    function stemLevel(key) {
+        if (win.backend && win.backend.stemEnergy && win.backend.stemEnergy[key] !== undefined) {
+            return Math.max(0, Math.min(1, (Number(win.backend.stemEnergy[key]) || 0) * 3.5));
+        }
+        return 0;
+    }
+
+    function stemPresetMatches(gains) {
+        return Math.abs(stemGain("vocals") - gains.vocals) < 0.01
+            && Math.abs(stemGain("drums") - gains.drums) < 0.01
+            && Math.abs(stemGain("bass") - gains.bass) < 0.01
+            && Math.abs(stemGain("other") - gains.other) < 0.01;
+    }
+
     // Emitted when the user picks a theme in the top-right picker; the owner
     // (main.qml) persists it to Plasmoid.configuration.cinemaTheme, which is
     // bound back to `cinemaTheme` above, so the switch applies immediately.
@@ -271,8 +308,24 @@ Window {
             } else if (event.key === Qt.Key_Minus || event.key === Qt.Key_Underscore) {
                 win.setFontScale(win.cinemaFontScale - 0.1);
                 event.accepted = true;
+            } else if (event.key === Qt.Key_1 && win.stemsAvailable) {
+                win.backend.toggleStem("vocals");
+                event.accepted = true;
+            } else if (event.key === Qt.Key_2 && win.stemsAvailable) {
+                win.backend.toggleStem("drums");
+                event.accepted = true;
+            } else if (event.key === Qt.Key_3 && win.stemsAvailable) {
+                win.backend.toggleStem("bass");
+                event.accepted = true;
+            } else if (event.key === Qt.Key_4 && win.stemsAvailable) {
+                win.backend.toggleStem("other");
+                event.accepted = true;
             } else if (event.key === Qt.Key_0) {
-                win.setFontScale(1.0);
+                if (win.stemsAvailable) {
+                    win.backend.setStemPreset("full");
+                } else {
+                    win.setFontScale(1.0);
+                }
                 event.accepted = true;
             } else if (event.key === Qt.Key_F11 || event.key === Qt.Key_Q) {
                 win.closeCinema();
@@ -320,6 +373,233 @@ Window {
             Behavior on anchors.bottomMargin { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
             onCloseRequested: win.closeSync()
             onInteracted: win.syncInteracted()
+        }
+
+        // Live 4-stem mixer deck (visible only while Demucs separation is running).
+        // Anchored bottom-center; lifts above SyncPanel when that opens so they never overlap.
+        Rectangle {
+            id: stemDeck
+            z: 18
+            width: Math.min(stemDeckContent.implicitWidth + 32, Math.max(280, win.width - 48))
+            height: stemDeckContent.implicitHeight + 22
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: win.syncOpen ? (syncPanel.height + 44) : 24
+            radius: 18
+            color: win.lightBackdrop ? Qt.rgba(1, 1, 1, 0.78) : Qt.rgba(0.04, 0.05, 0.08, 0.80)
+            border.width: 1
+            border.color: win.chipFill(0.16)
+            opacity: win.stemsAvailable && (win.controlsActive || themePopup.visible || win.stemDeckActiveDrags > 0) ? 0.94 : 0.0
+            visible: win.stemsAvailable && opacity > 0.01
+            clip: true
+
+            Behavior on opacity { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+            Behavior on anchors.bottomMargin { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
+
+            // Absorb clicks inside the deck so empty gaps don't fall through to lyrics.
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.AllButtons
+                onPressed: win.wakeControls()
+            }
+
+            Column {
+                id: stemDeckContent
+                anchors.centerIn: parent
+                spacing: 10
+
+                Row {
+                    id: stemSlidersRow
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 16
+
+                    Repeater {
+                        model: win.stemDefs
+
+                        delegate: Column {
+                            id: stemItem
+                            required property var modelData
+
+                            readonly property real gainValue: win.stemGain(modelData.key)
+                            readonly property real levelNorm: win.stemLevel(modelData.key)
+                            readonly property bool muted: gainValue < 0.01
+
+                            width: 112
+                            spacing: 4
+
+                            Item {
+                                width: parent.width
+                                height: 18
+
+                                Row {
+                                    anchors.left: parent.left
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 4
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: stemItem.modelData.label
+                                        color: stemItem.muted ? win.chipFill(0.50) : win.chipInk
+                                        font.family: "Noto Sans"
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Text {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: stemItem.modelData.hotkey
+                                        color: win.chipFill(0.45)
+                                        font.family: "Noto Sans"
+                                        font.pixelSize: 10
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+
+                                Text {
+                                    anchors.right: parent.right
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: Math.round(stemItem.gainValue * 100) + "%"
+                                    color: stemItem.muted ? win.chipFill(0.45) : win.chipFill(0.80)
+                                    font.family: "Noto Sans"
+                                    font.pixelSize: 11
+                                    font.weight: Font.DemiBold
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
+                                    onClicked: {
+                                        win.wakeControls();
+                                        win.backend.toggleStem(stemItem.modelData.key);
+                                    }
+                                }
+                            }
+
+                            // Delayed live RMS level bar aligned to speaker output.
+                            Rectangle {
+                                width: parent.width
+                                height: 4
+                                radius: 2
+                                color: win.chipFill(0.14)
+
+                                Rectangle {
+                                    width: parent.width * stemItem.levelNorm
+                                    height: parent.height
+                                    radius: 2
+                                    color: stemItem.muted ? win.chipFill(0.32) : win.chipInk
+                                    Behavior on width { NumberAnimation { duration: 90; easing.type: Easing.OutQuad } }
+                                }
+                            }
+
+                            Slider {
+                                id: stemSlider
+                                width: parent.width
+                                height: 22
+                                from: 0.0
+                                to: 1.5
+                                stepSize: 0.05
+                                snapMode: Slider.SnapAlways
+                                hoverEnabled: true
+
+                                Binding {
+                                    target: stemSlider
+                                    property: "value"
+                                    value: Math.min(1.5, stemItem.gainValue)
+                                    when: !stemSlider.pressed
+                                }
+
+                                onMoved: {
+                                    win.wakeControls();
+                                    win.backend.setStemGain(stemItem.modelData.key, value);
+                                }
+                                onPressedChanged: {
+                                    if (pressed) {
+                                        win.stemDeckActiveDrags += 1;
+                                        win.wakeControls();
+                                    } else {
+                                        win.stemDeckActiveDrags = Math.max(0, win.stemDeckActiveDrags - 1);
+                                        win.wakeControls();
+                                    }
+                                }
+
+                                background: Rectangle {
+                                    x: stemSlider.leftPadding
+                                    y: stemSlider.topPadding + stemSlider.availableHeight / 2 - height / 2
+                                    width: stemSlider.availableWidth
+                                    height: 4
+                                    radius: 2
+                                    color: win.chipFill(0.16)
+
+                                    Rectangle {
+                                        width: stemSlider.visualPosition * parent.width
+                                        height: parent.height
+                                        radius: 2
+                                        color: stemItem.muted ? win.chipFill(0.35) : win.chipInk
+                                    }
+                                }
+
+                                handle: Rectangle {
+                                    x: stemSlider.leftPadding + stemSlider.visualPosition * (stemSlider.availableWidth - width)
+                                    y: stemSlider.topPadding + stemSlider.availableHeight / 2 - height / 2
+                                    width: 14
+                                    height: 14
+                                    radius: 7
+                                    color: win.chipInk
+                                    scale: stemSlider.pressed ? 1.15 : (stemSlider.hovered ? 1.06 : 1.0)
+                                    Behavior on scale { NumberAnimation { duration: 100 } }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row {
+                    id: stemPresetsRow
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: 8
+
+                    Repeater {
+                        model: win.stemPresets
+
+                        delegate: Rectangle {
+                            id: presetChip
+                            required property var modelData
+
+                            readonly property bool active: win.stemPresetMatches(modelData.gains)
+
+                            width: presetText.implicitWidth + 20
+                            height: 28
+                            radius: 14
+                            color: win.chipFill(active ? 0.30 : (presetMouse.containsMouse ? 0.22 : 0.12))
+                            border.width: 1
+                            border.color: win.chipFill(active ? 0.42 : 0.16)
+                            Behavior on color { ColorAnimation { duration: 120 } }
+
+                            Text {
+                                id: presetText
+                                anchors.centerIn: parent
+                                text: presetChip.modelData.label
+                                color: win.chipInk
+                                font.family: "Noto Sans"
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+
+                            MouseArea {
+                                id: presetMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
+                                onClicked: {
+                                    win.wakeControls();
+                                    win.backend.setStemPreset(presetChip.modelData.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Top-right floating controls, shared by all themes: theme picker,
