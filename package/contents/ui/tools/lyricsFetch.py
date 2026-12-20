@@ -100,7 +100,12 @@ def parse_ts_ns(s: str) -> int:
 
 def _finish(lines):
     out = [{"time": 0, "line": ""}]
-    out.extend(sorted(lines, key=lambda x: x["time"]))
+    for line in sorted(lines, key=lambda x: x["time"]):
+        # Generate romanization when the source gave none for Arabic-script lines.
+        if not line.get("roman") and store._ARABIC_SCRIPT.search(line.get("line") or ""):
+            line = dict(line)
+            line["roman"] = store.transliterate_urdu(line["line"])
+        out.append(line)
     return out
 
 

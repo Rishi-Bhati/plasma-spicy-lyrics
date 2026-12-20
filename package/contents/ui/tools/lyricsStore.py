@@ -438,6 +438,163 @@ def _duration_ok(entry_ms: int, want_ms: int) -> bool:
     return entry_ms <= 0 or want_ms <= 0 or abs(entry_ms - want_ms) <= 5000
 
 
+# --- Approximate Urdu/Arabic-script romanization -------------------------------------
+# Generated only when a source provides no romanization of its own. This is a
+# heuristic transliterator (inherent vowels in Urdu script are often unwritten),
+# so output is pronunciation guidance, not exact scholarship.
+
+_URDU_CONS = {
+    "ب": "b", "پ": "p", "ت": "t", "ٹ": "T", "ث": "s", "ج": "j", "چ": "ch",
+    "ح": "h", "خ": "kh", "د": "d", "ڈ": "D", "ذ": "z", "ر": "r", "ڑ": "R",
+    "ز": "z", "ژ": "zh", "س": "s", "ش": "sh", "ص": "s", "ض": "z", "ط": "t",
+    "ظ": "z", "غ": "gh", "ف": "f", "ق": "q", "ک": "k", "گ": "g", "ل": "l",
+    "م": "m", "ن": "n", "ہ": "h", "ۃ": "h", "ع": "",
+}
+_URDU_DIACRITIC_VOWEL = {"ً": "an", "ٌ": "un", "ٍ": "in", "َ": "a", "ُ": "u", "ِ": "i", "ْ": ""}
+_ARABIC_SCRIPT = re.compile(r"[؀-ۿݐ-ݿࢠ-ࢿﭐ-﷿ﹰ-﻿]")
+
+
+def _transliterate_word(word: str) -> str:
+    # Sentence punctuation at the logical end shouldn't count as a following
+    # letter for vowel lookahead (چلا، is still a word-final alif).
+    trailing = ""
+    while word and word[-1] in "،؟۔!?,‏‏":
+        trailing = word[-1] + trailing
+        word = word[:-1]
+    chars = list(word)
+    out = ""
+    last_cons = ""
+    i = 0
+    n = len(chars)
+    while i < n:
+        ch = chars[i]
+        if ch == "ّ":  # shadda geminates the previous consonant
+            out += last_cons
+            i += 1
+            continue
+        if ch in _URDU_DIACRITIC_VOWEL or ch in ("ٰ", "ـ"):
+            out += _URDU_DIACRITIC_VOWEL.get(ch, "a" if ch == "ٰ" else "")
+            i += 1
+            continue
+        if ch == "ھ":  # he-doachashmi: aspiration of the previous consonant
+            out += "h"
+            i += 1
+            continue
+        if ch == "ں":  # noon ghunna: nasalises the previous vowel
+            out += "n"
+            i += 1
+            continue
+        if ch in ("ا", "آ", "أ", "إ", "ؤ", "ئ", "ی", "ے", "ۀ", "و", "ء"):
+            # A vowel letter not consumed by the previous consonant (word-initial etc.)
+            if ch == "و" and i + 1 < n and chars[i + 1] == "ہ":
+                out += "woh"
+                i += 2
+            elif ch == "آ":
+                out += "aa"
+                i += 1
+            elif ch == "ا":
+                out += "a"
+                i += 1
+            elif ch == "أ":
+                out += "a"
+                i += 1
+            elif ch == "إ":
+                out += "i"
+                i += 1
+            elif ch == "ؤ":
+                out += "u"
+                i += 1
+            elif ch == "ئ":
+                out += "i"
+                i += 1
+            elif ch == "ی":
+                out += "i"
+                i += 1
+            elif ch in ("ے", "ۀ"):
+                out += "ye" if out.endswith("a") else "e"
+                i += 1
+            elif ch == "و":
+                out += "w"
+                i += 1
+            else:  # ء hamza
+                i += 1
+            continue
+        if ch not in _URDU_CONS:
+            out += {"،": ",", "؟": "?", "۔": "."}.get(ch, ch)  # punctuation and anything else
+            i += 1
+            continue
+        cons = _URDU_CONS[ch]
+        last_cons = cons
+        nxt = chars[i + 1] if i + 1 < n else ""
+        if nxt == "ھ":  # aspirated consonant: no vowel yet, ھ adds the h
+            out += cons
+            i += 1
+            continue
+        vowel = ""
+        consumed = 0
+        if nxt in _URDU_DIACRITIC_VOWEL:
+            vowel = _URDU_DIACRITIC_VOWEL[nxt]
+            consumed = 1
+        elif nxt == "ا" or nxt == "ئ":  # alif, or yeh-hamza used like alif (گئے)
+            if i + 2 < n and chars[i + 2] == "ے" and i + 2 == n - 1:
+                vowel = "aye"  # گئے-style: alif + bari ye at word end
+                consumed = 2
+            elif i + 2 >= n:  # word-final alif: single a
+                vowel = "a"
+                consumed = 1
+            else:
+                vowel = "aa"
+                consumed = 1
+        elif nxt == "آ":
+            vowel = "aa"
+            consumed = 1
+        elif nxt == "ی":
+            after = chars[i + 2] if i + 2 < n else ""
+            if after == "ں":
+                vowel = "i" if ch == "ہ" else "e"
+            elif after == "ا":
+                vowel = "y"  # کیا-style: yeh acts as consonant before alif
+            elif after == "":
+                vowel = "i"
+            else:
+                vowel = "ee"
+            consumed = 1
+        elif nxt == "ے":
+            vowel = "e"
+            consumed = 1
+        elif nxt == "و":
+            if i + 1 == n - 1:  # word-final waw
+                vowel = "u"
+            else:
+                vowel = "o"
+            consumed = 1
+        elif nxt == "":
+            vowel = ""  # bare word-final consonant
+        else:
+            vowel = "a"  # inherent vowel before another consonant
+        out += cons + vowel
+        i += 1 + consumed
+    punct = {"،": ",", "؟": "?", "۔": "."}
+    return out + "".join(punct.get(c, c) for c in trailing)
+
+
+def transliterate_urdu(text: str) -> str:
+    """Approximate Latin romanization for Arabic-script (Urdu) lines."""
+    return " ".join(_transliterate_word(w) for w in str(text or "").split(" "))
+
+def ensure_roman_lines(lines):
+    """Fill in romanization for Arabic-script lines that lack it (cached saves)."""
+    if not lines:
+        return lines
+    out = []
+    for line in lines:
+        if isinstance(line, dict) and not line.get("roman") and _ARABIC_SCRIPT.search(line.get("line") or ""):
+            line = dict(line)
+            line["roman"] = transliterate_urdu(line["line"])
+        out.append(line)
+    return out
+
+
 def _stored(base: Path, h: str, data: dict) -> dict:
     """A saved song. If its .lrc was edited after we wrote it, the user's edit is what counts."""
     lrc = base / str(data.get("lrcFile") or "")
@@ -447,10 +604,10 @@ def _stored(base: Path, h: str, data: dict) -> dict:
             if text != to_lrc(data["lines"], data):
                 lines, _m = parse_lrc(text)
                 if _real_lines(lines):
-                    return {"lines": lines, "file": str(lrc), "source": "lrc-file", "meta": _meta(data)}
+                    return {"lines": ensure_roman_lines(lines), "file": str(lrc), "source": "lrc-file", "meta": _meta(data)}
     except OSError:
         pass
-    return {"lines": data["lines"], "file": str(_sync_dir(base) / f"{h}.json"), "source": "store",
+    return {"lines": ensure_roman_lines(data["lines"]), "file": str(_sync_dir(base) / f"{h}.json"), "source": "store",
             "meta": dict(_meta(data), hash=h)}
 
 
@@ -478,7 +635,7 @@ def _lookup_lrc_files(base: Path, keys, duration_ms: int):
         m = re.match(r"^\s*(\d+):(\d{1,2})(?:\.\d+)?\s*$", meta.get("length", ""))
         if m and not _duration_ok((int(m.group(1)) * 60 + int(m.group(2))) * 1000, int(duration_ms or 0)):
             continue
-        return {"lines": lines, "file": str(f), "source": "lrc-file", "meta": meta}
+        return {"lines": ensure_roman_lines(lines), "file": str(f), "source": "lrc-file", "meta": meta}
     return None
 
 

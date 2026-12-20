@@ -118,6 +118,13 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(got[1].get("translation"), "translated line")
         self.assertEqual(got[1].get("roman"), "romanized line")
 
+    def test_roman_generated_for_saved_urdu_lines_without_one(self):
+        lines = full_lyrics()
+        lines[1]["line"] = "پتا نہیں چلا، ہم بدل گئے"
+        store.save(self.dir, lines, title="Urdu Song", artist="Artist", duration_ms=150000)
+        got = store.lookup(self.dir, "Urdu Song", "Artist")["lines"]
+        self.assertEqual(got[1].get("roman"), "pata nahin chala, ham badal gaye")
+
     def test_lookup_spotify_direct_and_mpris_metadata(self):
         lines = full_lyrics()
         store.save(self.dir, lines, title='City Of Stars - From "La La Land" Soundtrack', artist="Ryan Gosling",
