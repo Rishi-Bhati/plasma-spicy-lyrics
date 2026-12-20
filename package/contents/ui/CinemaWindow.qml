@@ -119,6 +119,9 @@ Window {
             return;
         }
         inhibitSeq += 1;
+        // A previous session may have leaked an inhibitor (it is backgrounded, so it
+        // survives this process dying); clear stale ones before starting ours.
+        inhibitRunner.run("pkill -f 'systemd-inhibi[t].*Spicy Lyrics' 2>/dev/null; true #" + inhibitSeq);
         inhibitCmd = "systemd-inhibit --what=idle:sleep --who='Spicy Lyrics'"
             + " --why='Full-screen lyrics are showing' sleep infinity & echo $! #" + inhibitSeq;
         inhibitRunner.run(inhibitCmd);
@@ -346,6 +349,20 @@ Window {
             sourceComponent: win.activeTheme.component
         }
 
+        // Full-screen cursor area above the theme (below every control): the
+        // HoverHandler alone misses spots covered by theme items, leaving the
+        // pointer visible after the controls fade. Clicks pass through to the
+        // theme below; interactive controls above set their own cursor shapes.
+        MouseArea {
+            anchors.fill: parent
+            z: 4
+            acceptedButtons: Qt.NoButton
+            hoverEnabled: true
+            propagateComposedEvents: true
+            cursorShape: (win.controlsActive || themePopup.visible || win.syncOpen)
+                ? Qt.ArrowCursor : Qt.BlankCursor
+        }
+
         // While the timing panel is open, the mouse wheel anywhere nudges the lyric timing (up:
         // lyrics earlier, down: later; Shift fine 10 ms, Ctrl coarse 250 ms). Otherwise the wheel
         // belongs to the theme, e.g. to scroll through the lyrics. NoButton lets clicks through.
@@ -401,6 +418,7 @@ Window {
             MouseArea {
                 anchors.fill: parent
                 acceptedButtons: Qt.AllButtons
+                cursorShape: win.controlsActive ? Qt.ArrowCursor : Qt.BlankCursor
                 onPressed: win.wakeControls()
             }
 

@@ -42,6 +42,8 @@ TestCase {
         verify(win !== null, "CinemaWindow created");
         wait(1500);
         verify(win.inhibitPid > 0, "inhibitor pid: " + win.inhibitPid);
+        wait(4000); // idleTimer (3.2s) fades controls
+        verify(!win.controlsActive, "controls faded after idle");
         win.destroy();
         wait(500);
     }
