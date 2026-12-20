@@ -106,6 +106,46 @@ Window {
         }
     }
 
+    // Keep the screen awake and the system from sleeping while full screen is up.
+    // A backgrounded systemd-inhibit holds idle+sleep locks; its pid comes back on
+    // stdout and it is killed when this window goes away. If systemd-inhibit is
+    // unavailable the pid stays 0 and nothing happens.
+    property string inhibitCmd: ""
+    property int inhibitPid: 0
+    property int inhibitSeq: 0
+
+    function startInhibitor() {
+        if (inhibitPid > 0 || inhibitCmd !== "") {
+            return;
+        }
+        inhibitSeq += 1;
+        inhibitCmd = "systemd-inhibit --what=idle:sleep --who='Spicy Lyrics'"
+            + " --why='Full-screen lyrics are showing' sleep infinity & echo $! #" + inhibitSeq;
+        inhibitRunner.run(inhibitCmd);
+    }
+
+    function stopInhibitor() {
+        if (inhibitPid > 0) {
+            inhibitRunner.run("kill " + inhibitPid + " 2>/dev/null");
+            inhibitPid = 0;
+        }
+        inhibitCmd = "";
+    }
+
+    Component.onDestruction: stopInhibitor()
+
+    RunCommand {
+        id: inhibitRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout) {
+            if (cmd !== win.inhibitCmd) {
+                return;
+            }
+            win.inhibitCmd = "";
+            const m = String(stdout || "").match(/\d+/);
+            win.inhibitPid = m ? parseInt(m[0]) : 0;
+        }
+    }
+
     function wakeControls() {
         controlsActive = true;
         idleTimer.restart();
@@ -147,7 +187,10 @@ Window {
         closeCinema();
     }
 
-    Component.onCompleted: wakeControls()
+    Component.onCompleted: {
+        wakeControls();
+        startInhibitor();
+    }
 
     Timer {
         id: syncPeekTimer
