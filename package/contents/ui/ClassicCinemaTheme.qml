@@ -592,7 +592,7 @@ Item {
                         readonly property bool hovered: cinemaLineMouse.containsMouse
                         readonly property bool hasWords: line.tokens && line.tokens.length > 0
                         readonly property bool hasBg: hasWords && line.bgTokens && line.bgTokens.length > 0
-                        readonly property bool hasTrans: hasWords && root.showTranslation && !!(line.roman || line.translation)
+                        readonly property bool hasTrans: hasWords && root.backend.showTranslation !== false && !!(line.roman || line.translation)
                         readonly property string transText: line.roman || line.translation || ""
                         readonly property bool opposite: !!line.opposite
                         // In a duet both sides keep clear of the other: lines use 85% of the width
@@ -823,6 +823,7 @@ Item {
                 width: parent.width * 0.92
                 height: 110
                 visible: root.stemsActive && (root.backend.pitchPoints || []).length > 1
+                    && root.backend.pitchRibbonOn !== false
                 points: root.backend.pitchPoints || []
                 lineColor: Qt.rgba(1, 1, 1, 1)
             }

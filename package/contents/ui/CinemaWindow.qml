@@ -1096,6 +1096,126 @@ Window {
                 ToolTip.delay: 300
             }
 
+            // Clip recorder (Shift+R): red dot blinks while recording/muxing
+            Rectangle {
+                width: 34
+                height: 34
+                radius: 17
+                color: win.chipFill(clipBtnMouse.containsMouse ? 0.22 : 0.10)
+                border.width: 1
+                border.color: win.clipRecording ? "#e04848" : win.chipFill(0.14)
+                Behavior on color { ColorAnimation { duration: 120 } }
+
+                Rectangle {
+                    anchors.centerIn: parent
+                    width: 13
+                    height: 13
+                    radius: 6.5
+                    color: "#e04848"
+                    opacity: win.clipRecording ? 1 : 0.55
+                    SequentialAnimation on opacity {
+                        running: win.clipRecording
+                        loops: Animation.Infinite
+                        onRunningChanged: if (!running) parent.opacity = 1
+                        NumberAnimation { to: 0.3; duration: 500; easing.type: Easing.InOutSine }
+                        NumberAnimation { to: 1.0; duration: 500; easing.type: Easing.InOutSine }
+                    }
+                }
+
+                MouseArea {
+                    id: clipBtnMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
+                    onClicked: {
+                        win.wakeControls();
+                        if (win.clipRecording) {
+                            win.stopClipRecording();
+                        } else {
+                            win.startClipRecording();
+                        }
+                    }
+                }
+
+                ToolTip.visible: clipBtnMouse.containsMouse
+                ToolTip.text: win.clipRecording ? i18n("Stop clip") : i18n("Record 15s clip (Shift+R)")
+                ToolTip.delay: 300
+            }
+
+            // Melody ribbon toggle (lookahead pitch preview while karaoke runs)
+            Rectangle {
+                width: 34
+                height: 34
+                radius: 17
+                color: win.chipFill(ribbonBtnMouse.containsMouse ? 0.22 : 0.10)
+                border.width: 1
+                border.color: win.chipFill(0.14)
+                opacity: win.backend.pitchRibbonOn === false ? 0.45 : 1.0
+                Behavior on color { ColorAnimation { duration: 120 } }
+                Behavior on opacity { NumberAnimation { duration: 150 } }
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "♪"
+                    color: win.chipInk
+                    font.family: "Noto Sans"
+                    font.pixelSize: 17
+                    font.weight: Font.Bold
+                }
+
+                MouseArea {
+                    id: ribbonBtnMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
+                    onClicked: {
+                        win.wakeControls();
+                        win.backend.pitchRibbonOn = win.backend.pitchRibbonOn === false;
+                    }
+                }
+
+                ToolTip.visible: ribbonBtnMouse.containsMouse
+                ToolTip.text: i18n("Melody ribbon (karaoke lookahead)")
+                ToolTip.delay: 300
+            }
+
+            // Translation / romanization toggle
+            Rectangle {
+                width: 34
+                height: 34
+                radius: 17
+                color: win.chipFill(transBtnMouse.containsMouse ? 0.22 : 0.10)
+                border.width: 1
+                border.color: win.chipFill(0.14)
+                opacity: win.backend.showTranslation === false ? 0.45 : 1.0
+                Behavior on color { ColorAnimation { duration: 120 } }
+                Behavior on opacity { NumberAnimation { duration: 150 } }
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "Tr"
+                    color: win.chipInk
+                    font.family: "Noto Sans"
+                    font.pixelSize: 13
+                    font.weight: Font.Bold
+                }
+
+                MouseArea {
+                    id: transBtnMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
+                    onClicked: {
+                        win.wakeControls();
+                        win.backend.showTranslation = win.backend.showTranslation === false;
+                    }
+                }
+
+                ToolTip.visible: transBtnMouse.containsMouse
+                ToolTip.text: i18n("Translation / romanization")
+                ToolTip.delay: 300
+            }
+
             // Retry sync
             Rectangle {
                 width: 34

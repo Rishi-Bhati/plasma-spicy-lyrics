@@ -74,6 +74,8 @@ Item {
     property var _stemEnergyQueue: []
     // Pitch points from the vocals stem, scheduled (+karaokeDelayMs) to when heard.
     property var pitchPoints: []
+    property bool pitchRibbonOn: true
+    property bool showTranslation: true
     property var _pitchQueue: []
     readonly property bool stemsAvailable: karaokeState === "running"
         && karaokeEngineName.indexOf("demucs") === 0
