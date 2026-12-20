@@ -177,12 +177,28 @@ Item {
     }
 
     // Wraps whole words into rows no wider than maxWidth and places each row left, right
-    // (alignRight) or mirrored for right-to-left scripts.
+    // (alignRight) or mirrored for right-to-left scripts. A word group wider than the line
+    // (syllables with no spaces between them, e.g. a credits line) is split at its token
+    // boundaries so it wraps instead of overflowing.
     readonly property var flowLayout: {
-        const groups = wordGroups;
         const maxW = Math.max(1, maxWidth);
         const spaceW = fm.advanceWidth(" ");
         const h = fm.height;
+        const groups = [];
+        const srcGroups = wordGroups;
+        for (let g = 0; g < srcGroups.length; g++) {
+            let w = 0;
+            for (let k = 0; k < srcGroups[g].length; k++) {
+                w += srcGroups[g][k].width;
+            }
+            if (w > maxW && srcGroups[g].length > 1) {
+                for (let k = 0; k < srcGroups[g].length; k++) {
+                    groups.push([srcGroups[g][k]]);
+                }
+            } else {
+                groups.push(srcGroups[g]);
+            }
+        }
         const rows = [];
         let row = null;
         for (let g = 0; g < groups.length; g++) {

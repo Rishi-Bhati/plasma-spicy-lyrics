@@ -25,6 +25,7 @@ of a venv that has them (the widget setting "Karaoke Python").
 """
 import argparse
 import json
+import math
 import os
 import queue
 import signal
@@ -41,6 +42,11 @@ FRAME_BYTES = 4 * CHANNELS  # float32 stereo
 SINK_NAME = "spicy_lyrics_karaoke"
 CLIENT_NAME = "Spicy Lyrics Karaoke"
 LOOKAHEAD = 4096  # samples of future context each emitted block has (93 ms)
+DIP_OUT_FRAMES = 3072    # ~70 ms cosine fade-out of dry pass-through to silence
+DIP_IN_FRAMES = 2048     # ~46 ms sine fade-in of separated instrumental from silence
+XFADE_OUT_FRAMES = 8192  # ~186 ms equal-power fade-out when turning karaoke off
+RAMP_IN_FRAMES = 512     # ~12 ms micro-fade-in from silence to avoid clicks
+DRAIN_CHUNKS = 3         # ~70 ms of trailing silence so pacat drains cleanly before exit
 STATE_FILE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
                           "spicy-lyrics", "karaoke-routing.json")
 
@@ -166,24 +172,72 @@ def unpin(node_id):
                        capture_output=True, timeout=5)
 
 
+def parse_volume(stream):
+    """Per-channel raw PulseAudio volume values, or None if muted/unavailable."""
+    if stream.get("mute"):
+        return None
+    vol = stream.get("volume")
+    if isinstance(vol, dict) and vol:
+        vals = [int(ch["value"]) for ch in vol.values() if isinstance(ch, dict) and "value" in ch]
+        if vals and max(vals) > 0:
+            return vals
+    return None
+
+
+def set_stream_volume(index, values):
+    pactl("set-sink-input-volume", str(index), *[str(max(0, int(v))) for v in values], check=False)
+
+
+def resolve_restore_sink(state, names):
+    """Returns (dest_sink_name, should_unpin) for moving streams off SINK_NAME."""
+    follow = state.get("follow", True)
+    saved = state.get("output") or ""
+    if not follow and saved and saved != SINK_NAME and saved in names.values():
+        return saved, False
+    # Following the default output (or the pinned sink vanished): move to the current
+    # default sink before unloading our null sink, then unpin so it keeps following default.
+    dest = default_sink()
+    if dest and dest in names.values():
+        return dest, True
+    for n in names.values():
+        if n != SINK_NAME:
+            return n, True
+    return "", True
+
+
 def cleanup(state=None):
     """Puts every stream on our sink back where it came from and removes the sink."""
     state = state if state is not None else load_state()
     names = sink_names()
     ours = [i for i, n in names.items() if n == SINK_NAME]
-    follow = state.get("follow", True)
-    back = "" if follow else (state.get("output") or "")
-    if back not in names.values():
-        back, follow = "", True
-    for idx in our_modules():  # streams on it fall back to the default output by themselves
-        if back:
-            for s in pactl_json("sink-inputs"):
-                if s.get("sink") in ours:
-                    pactl("move-sink-input", str(s["index"]), back, check=False)
-        pactl("unload-module", str(idx), check=False)
-    if follow:
-        for node in state.get("moved", []):
+    dest, should_unpin = resolve_restore_sink(state, names)
+    unpin_nodes = list(state.get("moved", []))
+
+    # Move streams off SINK_NAME *before* unloading the module: unloading a sink while a
+    # stream is still attached and pinned to it can make PipeWire cork or stop playback.
+    if ours:
+        for s in pactl_json("sink-inputs"):
+            if s.get("properties", {}).get("application.name") == CLIENT_NAME:
+                continue
+            if s.get("sink") in ours:
+                if dest:
+                    pactl("move-sink-input", str(s["index"]), dest, check=False)
+                node = str(s.get("properties", {}).get("object.id", ""))
+                if node and node not in unpin_nodes:
+                    unpin_nodes.append(node)
+
+    # Restore any stream volumes saved before an interrupted fade-in.
+    for idx_str, vals in (state.get("volumes") or {}).items():
+        if vals:
+            set_stream_volume(idx_str, vals)
+
+    if should_unpin:
+        for node in unpin_nodes:
             unpin(node)
+
+    for idx in our_modules():
+        pactl("unload-module", str(idx), check=False)
+
     try:
         os.remove(STATE_FILE)
     except OSError:
@@ -198,9 +252,12 @@ class Router:
         self.output = ""     # sink the instrumental goes to
         self.follow = True   # ...or wherever the default output is (it can change while on)
         self.moved = []      # node ids we moved, to unpin again afterwards
+        self.volumes = {}    # str(sink_input_index) -> orig per-channel volumes during fade-in
         self.module = None
 
-    def setup(self, waiting):
+    def setup_sink(self, waiting):
+        """Finds the player, chooses the output sink, and creates our null sink without
+        moving the player's stream yet so audio stays live while parec/pacat start."""
         cleanup()  # a previous run may have died without undoing its routing
         targets = find_targets(self.words)
         if not targets:
@@ -226,8 +283,13 @@ class Router:
                             'sink_properties=device.description="Spicy Lyrics Karaoke"'
                             " node.hidden=true priority.session=0 priority.driver=0"
                             " device.class=filter").strip()
-        self.capture()
         return self.output
+
+    def setup(self, waiting):
+        output = self.setup_sink(waiting)
+        if output:
+            self.capture()
+        return output
 
     def capture(self):
         """Moves any matching stream (new ones appear on track changes) into our sink."""
@@ -240,12 +302,72 @@ class Router:
                     self.moved.append(node)
                     self.save()
 
+    def restore_streams(self, fade_ms=180, steps=6):
+        """Moves captured streams back to the live output BEFORE unloading our sink,
+        fading their volume in from 0 so the handoff from pacat has no pop or stop."""
+        names = sink_names()
+        ours = [i for i, n in names.items() if n == SINK_NAME]
+        if not ours:
+            return
+        state = {"output": self.output, "follow": self.follow, "moved": self.moved}
+        dest, should_unpin = resolve_restore_sink(state, names)
+        if not dest:
+            return
+
+        to_restore = []
+        for s in pactl_json("sink-inputs"):
+            if s.get("properties", {}).get("application.name") == CLIENT_NAME:
+                continue
+            if s.get("sink") in ours:
+                to_restore.append(s)
+                node = str(s.get("properties", {}).get("object.id", ""))
+                if node and node not in self.moved:
+                    self.moved.append(node)
+
+        if not to_restore:
+            return
+
+        faded = []  # list of (index, orig_vals)
+        if fade_ms > 0 and steps > 0:
+            for s in to_restore:
+                vals = parse_volume(s)
+                if vals:
+                    faded.append((s["index"], vals))
+                    self.volumes[str(s["index"])] = vals
+            if faded:
+                self.save()
+                for idx, vals in faded:
+                    set_stream_volume(idx, [0] * len(vals))
+
+        try:
+            for s in to_restore:
+                pactl("move-sink-input", str(s["index"]), dest, check=False)
+            if should_unpin:
+                for node in list(self.moved):
+                    unpin(node)
+            if faded:
+                step_s = (fade_ms / 1000.0) / steps
+                for step in range(1, steps + 1):
+                    time.sleep(step_s)
+                    gain = math.sin((step / steps) * (math.pi * 0.5))
+                    for idx, vals in faded:
+                        target = vals if step == steps else [round(v * gain) for v in vals]
+                        set_stream_volume(idx, target)
+        finally:
+            if faded:
+                for idx, vals in faded:
+                    set_stream_volume(idx, vals)
+                self.volumes.clear()
+                self.save()
+
     def save(self):
-        save_state({"output": self.output, "follow": self.follow, "moved": self.moved})
+        save_state({"output": self.output, "follow": self.follow,
+                    "moved": self.moved, "volumes": self.volumes})
 
     def teardown(self):
         try:
-            cleanup({"output": self.output, "follow": self.follow, "moved": self.moved})
+            cleanup({"output": self.output, "follow": self.follow,
+                     "moved": self.moved, "volumes": self.volumes})
         except Exception as e:  # noqa: BLE001 - best effort while exiting
             log("cleanup failed:", e)
 
@@ -339,10 +461,10 @@ def make_engine(kind, block_ms):
             device = "cuda" if info["cuda"] else "cpu"
             block = int(RATE * block_ms / 1000)
             eng = DemucsEngine(block, device)
-            # The first passes are slow (kernel selection); time a warm one.
+            # The first pass is slow (kernel selection); run one warm pass to time steady state.
             import numpy as np
             noise = np.random.default_rng(0).standard_normal((block, CHANNELS)).astype(np.float32) * 0.1
-            for _ in range(4):
+            for _ in range(2):
                 eng.process(noise)
             eng.passMs = eng.lastMs
             eng.ring.zero_()
@@ -357,13 +479,197 @@ def make_engine(kind, block_ms):
 
 # ---- Pipeline -------------------------------------------------------------------------------
 
+class TransitionMixer:
+    """Audio state machine for smooth ON/OFF transitions and steady-state jitter buffering.
+
+    ON: plays incoming dry audio from the null sink while the engine primes (no long
+    silence gap), skips the engine's initial lookahead zeros, then performs a short dip
+    (cosine fade-out of dry over DIP_OUT_FRAMES to silence, followed by a sine fade-in
+    of separated instrumental over DIP_IN_FRAMES) so live dry audio and delayed wet audio
+    never overlap.
+    Running: plays from wet_fifo and re-primes with silence on pause/seek underruns.
+    OFF: equal-power cosine fade-out over XFADE_OUT_FRAMES plus DRAIN_CHUNKS of silence
+    so pacat flushes cleanly without a click."""
+
+    def __init__(self, chunk, target, lookahead=0, np_mod=None,
+                 dip_out=DIP_OUT_FRAMES, dip_in=DIP_IN_FRAMES,
+                 xfade_out=XFADE_OUT_FRAMES,
+                 ramp_in=RAMP_IN_FRAMES, drain_chunks=DRAIN_CHUNKS):
+        if np_mod is None:
+            import numpy as np_mod
+        self.np = np_mod
+        self.chunk = chunk
+        self.target = target
+        self.skip_wet = max(0, int(lookahead))
+        self.dip_out = max(0, int(dip_out))
+        self.dip_in = max(0, int(dip_in))
+        self.xfade_out = max(1, int(xfade_out))
+        self.ramp_in = max(0, int(ramp_in))
+        self.drain_chunks = max(0, int(drain_chunks))
+        self.mode = "priming"
+        self.wet_fifo = bytearray()
+        self.dry_fifo = bytearray()
+        self.buffering = False
+        self.dry_started = False
+        self.resume_ramp = 0
+        self.dip_pos = 0
+        self.fade_out_pos = 0
+        self.drain_left = 0
+        self.dry_count = 0
+        self.ready_fired = False
+        self._silence = b"\0" * (chunk * FRAME_BYTES)
+
+    def push_dry(self, data):
+        if self.mode not in ("priming", "dip_out") or not data:
+            return
+        self.dry_fifo += data
+        max_bytes = self.chunk * 6 * FRAME_BYTES
+        if len(self.dry_fifo) > max_bytes:
+            drop = ((len(self.dry_fifo) - max_bytes) // FRAME_BYTES) * FRAME_BYTES
+            if drop > 0:
+                del self.dry_fifo[:drop]
+
+    def push_wet(self, data):
+        if not data:
+            return
+        if self.skip_wet > 0:
+            frames = len(data) // FRAME_BYTES
+            drop = min(frames, self.skip_wet)
+            self.skip_wet -= drop
+            data = data[drop * FRAME_BYTES:]
+        if data:
+            self.wet_fifo += data
+
+    def begin_fade_out(self):
+        if self.mode not in ("fading_out", "done"):
+            self.mode = "fading_out"
+            self.fade_out_pos = 0
+            self.drain_left = self.drain_chunks
+
+    def _pop(self, buf):
+        size = self.chunk * FRAME_BYTES
+        if len(buf) >= size:
+            data = bytes(buf[:size])
+            del buf[:size]
+            return data, True
+        return self._silence, False
+
+    def _apply_ramp_in(self, data, frames):
+        n = min(self.chunk, frames)
+        if n <= 0:
+            return data
+        np = self.np
+        arr = np.frombuffer(data, dtype=np.float32).reshape(self.chunk, CHANNELS).copy()
+        t = np.arange(n, dtype=np.float32) / float(n)
+        arr[:n] *= np.sin(t * (np.pi * 0.5))[:, None]
+        return arr.astype(np.float32).tobytes()
+
+    def next_chunk(self):
+        """Returns (pcm_bytes, became_ready, wet_level_or_None)."""
+        np = self.np
+        size = self.chunk * FRAME_BYTES
+        wet_level = len(self.wet_fifo) // FRAME_BYTES
+        became_ready = False
+
+        if self.mode == "done":
+            return b"", False, None
+
+        if self.mode == "priming":
+            if wet_level >= self.target:
+                self.dip_pos = 0
+                if self.dip_out > 0 and self.dry_started:
+                    self.mode = "dip_out"
+                elif self.dip_in > 0:
+                    self.mode = "dip_in"
+                    self.dry_fifo.clear()
+                else:
+                    self.mode = "running"
+                    self.dry_fifo.clear()
+                    if not self.ready_fired:
+                        self.ready_fired = True
+                        became_ready = True
+            else:
+                data, ok = self._pop(self.dry_fifo)
+                if ok and not self.dry_started:
+                    self.dry_started = True
+                    data = self._apply_ramp_in(data, self.ramp_in)
+                return data, False, None
+
+        if self.mode == "dip_out":
+            dry_bytes, _ = self._pop(self.dry_fifo)
+            dry_arr = np.frombuffer(dry_bytes, dtype=np.float32).reshape(self.chunk, CHANNELS)
+            t = np.clip((self.dip_pos + np.arange(self.chunk, dtype=np.float32)) / float(self.dip_out),
+                        0.0, 1.0)
+            out = dry_arr * np.cos(t * (np.pi * 0.5))[:, None]
+            self.dip_pos += self.chunk
+            if self.dip_pos >= self.dip_out:
+                self.dip_pos = 0
+                self.dry_fifo.clear()
+                self.mode = "dip_in" if self.dip_in > 0 else "running"
+            return out.astype(np.float32).tobytes(), False, None
+
+        if self.mode == "dip_in":
+            if not self.ready_fired:
+                self.ready_fired = True
+                became_ready = True
+            wet_bytes, _ = self._pop(self.wet_fifo)
+            wet_arr = np.frombuffer(wet_bytes, dtype=np.float32).reshape(self.chunk, CHANNELS)
+            t = np.clip((self.dip_pos + np.arange(self.chunk, dtype=np.float32)) / float(self.dip_in),
+                        0.0, 1.0)
+            out = wet_arr * np.sin(t * (np.pi * 0.5))[:, None]
+            self.dip_pos += self.chunk
+            if self.dip_pos >= self.dip_in:
+                self.mode = "running"
+            return out.astype(np.float32).tobytes(), became_ready, wet_level
+
+        if self.mode == "running":
+            if not self.ready_fired:
+                self.ready_fired = True
+                became_ready = True
+            if self.buffering and wet_level >= self.target:
+                self.buffering = False
+                self.resume_ramp = self.ramp_in
+            if not self.buffering and wet_level >= self.chunk:
+                data = bytes(self.wet_fifo[:size])
+                del self.wet_fifo[:size]
+                if self.resume_ramp > 0:
+                    data = self._apply_ramp_in(data, self.resume_ramp)
+                    self.resume_ramp = 0
+                return data, became_ready, wet_level
+            if not self.buffering:
+                self.dry_count += 1
+            self.buffering = True
+            return self._silence, became_ready, None
+
+        # mode == "fading_out"
+        if self.fade_out_pos < self.xfade_out:
+            if self.ready_fired and not self.buffering and len(self.wet_fifo) >= size:
+                base, _ = self._pop(self.wet_fifo)
+            else:
+                base, _ = self._pop(self.dry_fifo)
+            arr = np.frombuffer(base, dtype=np.float32).reshape(self.chunk, CHANNELS)
+            t = np.clip((self.fade_out_pos + np.arange(self.chunk, dtype=np.float32)) / float(self.xfade_out),
+                        0.0, 1.0)
+            gain = np.cos(t * (np.pi * 0.5))
+            out = arr * gain[:, None]
+            self.fade_out_pos += self.chunk
+            return out.astype(np.float32).tobytes(), False, None
+
+        if self.drain_left > 0:
+            self.drain_left -= 1
+            return self._silence, False, None
+
+        self.mode = "done"
+        return b"", False, None
+
+
 class Pipeline:
     """parec -> blocks -> engine -> jitter buffer -> pacat.
 
     pacat takes audio exactly as fast as it plays, so the writer thread is the clock. It
-    plays silence until `target` frames are queued, and again after running dry (pause,
-    seek), so blocks that arrive in bursts still play back without gaps and the delay
-    stays the same."""
+    passes dry audio through while priming and dips briefly into the separated audio once
+    `target` frames are queued; after running dry (pause, seek) it plays silence until
+    re-primed so the delay stays the same."""
 
     CHUNK = 1024           # frames per write
     OUT_MS = 70            # pacat and the sink, measured end to end against the speaker
@@ -377,15 +683,16 @@ class Pipeline:
         self.read_total = 0     # frames captured
         self.used_total = 0     # frames handed to the engine
         self.inq = queue.Queue()
-        self.fifo = bytearray()
         self.lock = threading.Lock()
         pass_s = getattr(engine, "passMs", 0) / 1000
         block_s = engine.block / RATE
         # A block lands every block_s; between two the fifo must not run dry, plus some
         # slack for a slower pass.
         self.target = int(RATE * (block_s + max(0.08, pass_s * 0.5))) if engine.lookahead else self.CHUNK * 2
+        self.mixer = TransitionMixer(self.CHUNK, self.target, engine.lookahead, np)
         self.inflight = []      # frames between capture and pacat, sampled on every write
-        self.dry = 0
+        self.ready_event = threading.Event()
+        self.started = False
         self.rec = subprocess.Popen(
             ["parec", "--raw", "-d", SINK_NAME + ".monitor", "--rate=%d" % RATE,
              "--channels=%d" % CHANNELS, "--format=float32le", "--latency-msec=%d" % self.IN_MS,
@@ -401,8 +708,22 @@ class Pipeline:
             fcntl.fcntl(self.play.stdin.fileno(), 1031, 4096)  # F_SETPIPE_SZ
         except OSError:
             pass
-        self.threads = [threading.Thread(target=self.reader, daemon=True),
-                        threading.Thread(target=self.writer, daemon=True)]
+        self.reader_thread = threading.Thread(target=self.reader, daemon=True)
+        self.writer_thread = threading.Thread(target=self.writer, daemon=True)
+
+    @property
+    def dry(self):
+        return self.mixer.dry_count
+
+    def start(self):
+        if not self.started:
+            self.started = True
+            self.reader_thread.start()
+            self.writer_thread.start()
+
+    def begin_fade_out(self):
+        with self.lock:
+            self.mixer.begin_fade_out()
 
     def reader(self):
         chunk = 1024 * FRAME_BYTES
@@ -411,36 +732,30 @@ class Pipeline:
             data = f.read(chunk)
             if not data:
                 break
-            self.read_total += len(data) // FRAME_BYTES
+            frames = len(data) // FRAME_BYTES
+            with self.lock:
+                self.read_total += frames
+                self.mixer.push_dry(data)
             self.inq.put(data)
         g_stop.set()
 
     def writer(self):
         f = self.play.stdin
-        size = self.CHUNK * FRAME_BYTES
-        silence = b"\0" * size
-        buffering = True
-        while not g_stop.is_set():
+        while True:
             with self.lock:
-                level = len(self.fifo) // FRAME_BYTES
-                if buffering and level >= self.target:
-                    buffering = False
-                if not buffering and level >= self.CHUNK:
-                    data = bytes(self.fifo[:size])
-                    del self.fifo[:size]
-                else:
-                    if not buffering:
-                        self.dry += 1
-                    buffering = True
-                    data = silence
-                if not buffering:
-                    self.inflight.append(level + self.read_total - self.used_total)
+                data, became_ready, wet_level = self.mixer.next_chunk()
+                if wet_level is not None:
+                    self.inflight.append(wet_level + self.read_total - self.used_total)
+            if became_ready:
+                self.ready_event.set()
+            if not data:
+                break
             try:
                 f.write(data)
                 f.flush()
             except (BrokenPipeError, ValueError, OSError):
+                g_stop.set()
                 break
-        g_stop.set()
 
     def delay_ms(self):
         with self.lock:
@@ -453,29 +768,39 @@ class Pipeline:
     def run(self, report):
         np = self.np
         block = self.engine.block
-        for t in self.threads:
-            t.start()
+        self.start()
         pending = bytearray()
         need = block * FRAME_BYTES
         last_report = time.monotonic()
+        reported_ready = False
         while not g_stop.is_set():
             try:
-                pending += self.inq.get(timeout=0.5)
+                pending += self.inq.get(timeout=0.05)
             except queue.Empty:
                 pass
-            while len(pending) >= need:
+            while len(pending) >= need and not g_stop.is_set():
                 mix = np.frombuffer(bytes(pending[:need]), dtype=np.float32).reshape(-1, CHANNELS)
                 del pending[:need]
                 out = self.engine.process(mix).astype(np.float32).tobytes()
-                self.used_total += block
                 with self.lock:
-                    self.fifo += out
+                    self.used_total += block
+                    self.mixer.push_wet(out)
             now = time.monotonic()
-            if now - last_report > 2.0:
+            if not reported_ready and self.ready_event.is_set():
+                reported_ready = True
+                last_report = now
+                report(self.delay_ms(), getattr(self.engine, "passMs", 0), self.dry)
+            elif now - last_report > 2.0:
                 last_report = now
                 report(self.delay_ms(), getattr(self.engine, "passMs", 0), self.dry)
 
-    def close(self):
+    def close(self, wait_fade=False):
+        if wait_fade and self.started:
+            self.writer_thread.join(timeout=0.5)
+        try:
+            self.play.stdin.close()  # avoid a broken-pipe traceback when the interpreter flushes it
+        except Exception:  # noqa: BLE001
+            pass
         for p in (self.rec, self.play):
             try:
                 p.terminate()
@@ -494,6 +819,7 @@ def main():
     ap.add_argument("--block-ms", type=int, default=250)
     ap.add_argument("--cleanup", action="store_true")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--fallback", action="store_true")
     args = ap.parse_args()
 
     if args.check:
@@ -511,12 +837,19 @@ def main():
     if args.url:
         from wsClient import SimpleWS
         ws = SimpleWS(args.url, g_stop.is_set)
-        ws.send_text(json.dumps({"type": "karaoke_hello", "pid": os.getpid(), "key": ws.key}))
+        ws.send_text(json.dumps({"type": "karaoke_hello", "pid": os.getpid(),
+                                 "key": ws.key, "fallback": bool(args.fallback)}))
 
-        def watch_ws():  # the widget went away: stop and undo the routing
+        def watch_ws():  # the widget went away or asked us to stop: undo the routing
             try:
                 while not g_stop.is_set():
-                    ws.poll_messages(1.0)
+                    for raw in ws.poll_messages(0.5):
+                        try:
+                            if json.loads(raw).get("type") == "stop":
+                                g_stop.set()
+                                return
+                        except (ValueError, AttributeError):
+                            pass
             except Exception:  # noqa: BLE001
                 pass
             g_stop.set()
@@ -540,10 +873,16 @@ def main():
         engine = make_engine(args.engine, args.block_ms)
         if g_stop.is_set():
             return 0
-        output = router.setup(lambda: send("waiting", engine=engine.name))
-        if not output:
+        output = router.setup_sink(lambda: send("waiting", engine=engine.name))
+        if not output or g_stop.is_set():
             return 0
         pipe = Pipeline(engine, output, router.follow)
+        pipe.start()
+        # Let parec/pacat attach before moving the player's stream so there is no spawn gap.
+        g_stop.wait(0.05)
+        if g_stop.is_set():
+            return 0
+        router.capture()
         log("engine %s, playing on %s" % (engine.name, "the default output" if router.follow else output))
 
         def report(delay_ms, pass_ms, dry):
@@ -552,7 +891,6 @@ def main():
                 delay_ms = (engine.lookahead + pipe.target) / RATE * 1000 + pipe.OUT_MS + pipe.IN_MS
             send("running", engine=engine.name, delayMs=round(delay_ms), passMs=round(pass_ms),
                  dropouts=dry, output=output)
-        report(None, getattr(engine, "passMs", 0), 0)
         pipe.run(report)
         return 0
     except Exception as e:  # noqa: BLE001
@@ -562,9 +900,16 @@ def main():
     finally:
         g_stop.set()
         if pipe:
-            pipe.close()
+            pipe.begin_fade_out()
+            try:
+                router.restore_streams(fade_ms=180)
+            except Exception as e:  # noqa: BLE001 - best effort while exiting
+                log("restore failed:", e)
+            pipe.close(wait_fade=True)
         router.teardown()
         send("stopped")
+        if ws:
+            ws.close()
 
 
 if __name__ == "__main__":

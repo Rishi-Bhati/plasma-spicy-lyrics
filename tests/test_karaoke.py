@@ -55,5 +55,308 @@ class CenterTests(unittest.TestCase):
         self.assertTrue(np.allclose(out[1], 0.3))
 
 
+class RoutingAndCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.orig = {
+            "pactl": karaoke.pactl,
+            "pactl_json": karaoke.pactl_json,
+            "default_sink": karaoke.default_sink,
+            "our_modules": karaoke.our_modules,
+            "unpin": karaoke.unpin,
+            "save_state": karaoke.save_state,
+            "STATE_FILE": karaoke.STATE_FILE,
+        }
+        self.calls = []
+        karaoke.save_state = lambda state: self.calls.append(("save_state", dict(state)))
+        karaoke.STATE_FILE = "/tmp/nonexistent-spicy-lyrics-test-state.json"
+
+    def tearDown(self):
+        for k, v in self.orig.items():
+            setattr(karaoke, k, v)
+
+    def _wire(self, sinks, streams, default="jbl_speaker", modules=("99",)):
+        karaoke.pactl_json = lambda kind: sinks if kind == "sinks" else streams
+        karaoke.default_sink = lambda: default
+        karaoke.our_modules = lambda: list(modules)
+        karaoke.pactl = lambda *a, **kw: (self.calls.append(("pactl", a)), "")[1]
+        karaoke.unpin = lambda node: self.calls.append(("unpin", str(node)))
+
+    def test_cleanup_moves_to_current_default_before_unloading_when_follow_true(self):
+        sinks = [
+            {"index": 1, "name": "laptop_speakers", "properties": {}},
+            {"index": 2, "name": "jbl_speaker", "properties": {}},
+            {"index": 3, "name": karaoke.SINK_NAME, "properties": {}},
+        ]
+        streams = [
+            stream(10, 3, **{"object.id": "42", "application.name": "Spotify"}),
+            stream(11, 3, **{"object.id": "43", "application.name": karaoke.CLIENT_NAME}),
+        ]
+        self._wire(sinks, streams, default="jbl_speaker", modules=("99",))
+
+        # Even if state["output"] still names laptop_speakers, follow=True must restore to JBL.
+        karaoke.cleanup({"output": "laptop_speakers", "follow": True, "moved": ["42"]})
+
+        actions = [(tag, args[0] if tag == "pactl" else args) for tag, args in self.calls]
+        self.assertEqual(self.calls[0], ("pactl", ("move-sink-input", "10", "jbl_speaker")))
+        self.assertIn(("unpin", "42"), self.calls)
+        self.assertIn(("pactl", ("unload-module", "99")), self.calls)
+        # Move and unpin must both happen BEFORE unloading the null sink.
+        move_i = actions.index(("pactl", "move-sink-input"))
+        unpin_i = actions.index(("unpin", "42"))
+        unload_i = actions.index(("pactl", "unload-module"))
+        self.assertLess(move_i, unload_i)
+        self.assertLess(unpin_i, unload_i)
+        # Never move our own playback stream.
+        self.assertFalse(any(t == "pactl" and len(a) > 1 and a[1] == "11" for t, a in self.calls))
+
+    def test_cleanup_keeps_explicit_pin_when_follow_false(self):
+        sinks = [
+            {"index": 1, "name": "usb_dac", "properties": {}},
+            {"index": 2, "name": "jbl_speaker", "properties": {}},
+            {"index": 3, "name": karaoke.SINK_NAME, "properties": {}},
+        ]
+        streams = [stream(10, 3, **{"object.id": "42", "application.name": "Spotify"})]
+        self._wire(sinks, streams, default="jbl_speaker", modules=("99",))
+
+        karaoke.cleanup({"output": "usb_dac", "follow": False, "moved": ["42"]})
+
+        self.assertEqual(self.calls[0], ("pactl", ("move-sink-input", "10", "usb_dac")))
+        self.assertFalse(any(t == "unpin" for t, _ in self.calls))
+        self.assertEqual(self.calls[-1], ("pactl", ("unload-module", "99")))
+
+    def test_cleanup_falls_back_to_default_and_unpins_if_pinned_sink_vanished(self):
+        sinks = [
+            {"index": 2, "name": "jbl_speaker", "properties": {}},
+            {"index": 3, "name": karaoke.SINK_NAME, "properties": {}},
+        ]
+        streams = [stream(10, 3, **{"object.id": "42", "application.name": "Spotify"})]
+        self._wire(sinks, streams, default="jbl_speaker", modules=("99",))
+
+        karaoke.cleanup({"output": "unplugged_usb_dac", "follow": False, "moved": ["42"]})
+
+        self.assertEqual(self.calls[0], ("pactl", ("move-sink-input", "10", "jbl_speaker")))
+        self.assertIn(("unpin", "42"), self.calls)
+
+    def test_cleanup_restores_saved_volumes_after_crash(self):
+        sinks = [{"index": 2, "name": "jbl_speaker", "properties": {}},
+                 {"index": 3, "name": karaoke.SINK_NAME, "properties": {}}]
+        self._wire(sinks, [], default="jbl_speaker", modules=("99",))
+
+        karaoke.cleanup({"output": "jbl_speaker", "follow": True, "moved": [],
+                         "volumes": {"10": [52000, 52000]}})
+
+        self.assertIn(("pactl", ("set-sink-input-volume", "10", "52000", "52000")), self.calls)
+
+    def test_restore_streams_zeroes_moves_unpins_and_ramps_to_exact_volume(self):
+        sinks = [
+            {"index": 2, "name": "jbl_speaker", "properties": {}},
+            {"index": 3, "name": karaoke.SINK_NAME, "properties": {}},
+        ]
+        s = stream(10, 3, **{"object.id": "42", "application.name": "Spotify"})
+        s["mute"] = False
+        s["volume"] = {
+            "front-left": {"value": 60000, "value_percent": "92%"},
+            "front-right": {"value": 60000, "value_percent": "92%"},
+        }
+        self._wire(sinks, [s], default="jbl_speaker")
+
+        router = karaoke.Router(["spotify"])
+        router.output = "laptop_speakers"
+        router.follow = True
+        router.moved = ["42"]
+        router.restore_streams(fade_ms=5, steps=3)
+
+        pactl_calls = [a for t, a in self.calls if t == "pactl"]
+        # First set volume to 0, then move to current default, then ramp up to exact 60000.
+        self.assertEqual(pactl_calls[0], ("set-sink-input-volume", "10", "0", "0"))
+        self.assertEqual(pactl_calls[1], ("move-sink-input", "10", "jbl_speaker"))
+        self.assertIn(("unpin", "42"), self.calls)
+        vol_steps = [int(a[2]) for a in pactl_calls if a[0] == "set-sink-input-volume"]
+        self.assertEqual(vol_steps[0], 0)
+        self.assertEqual(vol_steps[-1], 60000)
+        self.assertEqual(vol_steps, sorted(vol_steps))
+        self.assertEqual(router.volumes, {})
+
+    def test_restore_streams_does_not_touch_muted_stream_volume(self):
+        sinks = [
+            {"index": 2, "name": "jbl_speaker", "properties": {}},
+            {"index": 3, "name": karaoke.SINK_NAME, "properties": {}},
+        ]
+        s = stream(10, 3, **{"object.id": "42", "application.name": "Spotify"})
+        s["mute"] = True
+        s["volume"] = {"front-left": {"value": 65536}, "front-right": {"value": 65536}}
+        self._wire(sinks, [s], default="jbl_speaker")
+
+        router = karaoke.Router(["spotify"])
+        router.follow = True
+        router.restore_streams(fade_ms=5, steps=2)
+
+        pactl_calls = [a for t, a in self.calls if t == "pactl"]
+        self.assertEqual(pactl_calls, [("move-sink-input", "10", "jbl_speaker")])
+
+
+class TransitionMixerTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("numpy not installed")
+        self.np = np
+
+    def _const(self, frames, value):
+        return self.np.full((frames, karaoke.CHANNELS), value, dtype=self.np.float32).tobytes()
+
+    def _arr(self, data):
+        return self.np.frombuffer(data, dtype=self.np.float32).reshape(-1, karaoke.CHANNELS)
+
+    def test_priming_plays_dry_skips_lookahead_and_dips_without_overlap(self):
+        np = self.np
+        m = karaoke.TransitionMixer(chunk=64, target=128, lookahead=32, np_mod=np,
+                                    dip_out=128, dip_in=128, xfade_out=128, ramp_in=16, drain_chunks=2)
+        # While priming, dry audio plays immediately with a short ramp-in on the first chunk.
+        m.push_dry(self._const(64, 1.0))
+        out, ready, level = m.next_chunk()
+        self.assertFalse(ready)
+        self.assertIsNone(level)
+        self.assertEqual(m.mode, "priming")
+        arr = self._arr(out)
+        self.assertAlmostEqual(float(arr[0, 0]), 0.0, places=4)
+        self.assertAlmostEqual(float(arr[-1, 0]), 1.0, places=4)
+
+        # Wet audio: 32 leading lookahead zeros (should be skipped) + 128 frames of value 2.0.
+        m.push_wet(self._const(32, 0.0) + self._const(128, 2.0))
+        self.assertEqual(len(m.wet_fifo) // karaoke.FRAME_BYTES, 128)
+        m.push_dry(self._const(128, 1.0))
+
+        # Next 2 chunks hit target -> dip_out: dry fades smoothly from 1.0 to ~0.0 with ZERO wet overlap.
+        out1, ready1, level1 = m.next_chunk()
+        self.assertFalse(ready1)
+        self.assertIsNone(level1)
+        self.assertEqual(m.mode, "dip_out")
+        self.assertEqual(len(m.wet_fifo) // karaoke.FRAME_BYTES, 128)  # wet untouched during dip_out
+        a1 = self._arr(out1)
+        self.assertAlmostEqual(float(a1[0, 0]), 1.0, places=3)
+        self.assertLess(float(a1[-1, 0]), float(a1[0, 0]))
+
+        out2, ready2, level2 = m.next_chunk()
+        self.assertFalse(ready2)
+        self.assertIsNone(level2)
+        self.assertEqual(m.mode, "dip_in")
+        self.assertEqual(len(m.dry_fifo), 0)
+        self.assertEqual(len(m.wet_fifo) // karaoke.FRAME_BYTES, 128)  # still untouched until dip_in
+        a2 = self._arr(out2)
+        self.assertLess(float(a2[-1, 0]), 0.05)
+
+        # Next 2 chunks are dip_in: becomes ready on first wet chunk and ramps wet (2.0) from 0 -> 2.0.
+        out3, ready3, level3 = m.next_chunk()
+        self.assertTrue(ready3)
+        self.assertEqual(level3, 128)
+        self.assertEqual(m.mode, "dip_in")
+        a3 = self._arr(out3)
+        self.assertAlmostEqual(float(a3[0, 0]), 0.0, places=4)
+        self.assertGreater(float(a3[-1, 0]), 1.0)
+
+        out4, ready4, _ = m.next_chunk()
+        self.assertFalse(ready4)
+        self.assertEqual(m.mode, "running")
+        a4 = self._arr(out4)
+        self.assertAlmostEqual(float(a4[-1, 0]), 2.0, delta=0.05)
+
+    def test_dip_skips_dip_out_when_dry_never_started(self):
+        np = self.np
+        m = karaoke.TransitionMixer(chunk=64, target=64, lookahead=0, np_mod=np,
+                                    dip_out=128, dip_in=64, ramp_in=16)
+        m.push_wet(self._const(64, 2.0))
+        out, ready, level = m.next_chunk()
+        self.assertTrue(ready)
+        self.assertEqual(level, 64)
+        self.assertEqual(m.mode, "running")
+        arr = self._arr(out)
+        self.assertAlmostEqual(float(arr[0, 0]), 0.0, places=4)
+        self.assertAlmostEqual(float(arr[-1, 0]), 2.0, delta=0.05)
+
+    def test_fade_out_before_ready_fades_dry_not_wet(self):
+        np = self.np
+        m = karaoke.TransitionMixer(chunk=64, target=128, lookahead=0, np_mod=np,
+                                    dip_out=64, dip_in=64, xfade_out=64, drain_chunks=1)
+        m.push_dry(self._const(128, 1.0))
+        m.push_wet(self._const(64, 5.0))  # below target, wet has not started playing
+        m.next_chunk()  # priming plays dry
+        m.begin_fade_out()
+        a = self._arr(m.next_chunk()[0])
+        # Must fade from dry (1.0), never jump to wet (5.0).
+        self.assertAlmostEqual(float(a[0, 0]), 1.0, places=3)
+        self.assertLess(float(a[-1, 0]), 0.1)
+
+    def test_running_underrun_reprimes_with_silence_and_ramps_back_in(self):
+        np = self.np
+        m = karaoke.TransitionMixer(chunk=64, target=128, lookahead=0, np_mod=np,
+                                    dip_out=64, dip_in=64, ramp_in=16)
+        m.push_wet(self._const(128, 1.0))
+        m.next_chunk()  # dip_in -> running (dry never started)
+        self.assertEqual(m.mode, "running")
+        m.next_chunk()  # consumes remaining 64 wet frames
+
+        # Next chunk underruns (pause/seek): increments dry_count, outputs silence.
+        out, _, level = m.next_chunk()
+        self.assertEqual(m.dry_count, 1)
+        self.assertTrue(m.buffering)
+        self.assertIsNone(level)
+        self.assertTrue(np.allclose(self._arr(out), 0.0))
+
+        # Below target: stays silent.
+        m.push_wet(self._const(64, 1.0))
+        out, _, _ = m.next_chunk()
+        self.assertTrue(m.buffering)
+        self.assertTrue(np.allclose(self._arr(out), 0.0))
+
+        # Reaches target: resumes with micro-ramp-in from 0 to 1.
+        m.push_wet(self._const(64, 1.0))
+        out, _, level = m.next_chunk()
+        self.assertFalse(m.buffering)
+        self.assertEqual(level, 128)
+        arr = self._arr(out)
+        self.assertAlmostEqual(float(arr[0, 0]), 0.0, places=4)
+        self.assertAlmostEqual(float(arr[-1, 0]), 1.0, places=4)
+
+    def test_fade_out_ramps_to_zero_and_drains_before_done(self):
+        np = self.np
+        m = karaoke.TransitionMixer(chunk=64, target=64, lookahead=0, np_mod=np,
+                                    dip_out=64, dip_in=64, xfade_out=128, drain_chunks=2)
+        m.push_wet(self._const(256, 1.0))
+        m.next_chunk()  # dip_in -> running
+        m.begin_fade_out()
+        self.assertEqual(m.mode, "fading_out")
+
+        a1 = self._arr(m.next_chunk()[0])
+        a2 = self._arr(m.next_chunk()[0])
+        self.assertAlmostEqual(float(a1[0, 0]), 1.0, places=3)
+        self.assertLess(float(a1[-1, 0]), float(a1[0, 0]))
+        self.assertLess(float(a2[-1, 0]), 0.05)
+
+        # Two silent drain chunks, then done (empty bytes).
+        for _ in range(2):
+            d, _, _ = m.next_chunk()
+            self.assertEqual(len(d), 64 * karaoke.FRAME_BYTES)
+            self.assertTrue(np.allclose(self._arr(d), 0.0))
+        d, _, _ = m.next_chunk()
+        self.assertEqual(d, b"")
+        self.assertEqual(m.mode, "done")
+
+
+class FallbackFlagTests(unittest.TestCase):
+    def test_cli_accepts_fallback_flag_with_check(self):
+        import json
+        import subprocess
+        r = subprocess.run(
+            [sys.executable, str(TOOLS / "karaoke.py"), "--check", "--fallback"],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        info = json.loads(r.stdout)
+        self.assertTrue(info["center"])
+        self.assertIn("demucs", info)
+        self.assertIn("cuda", info)
+
+
 if __name__ == "__main__":
     unittest.main()

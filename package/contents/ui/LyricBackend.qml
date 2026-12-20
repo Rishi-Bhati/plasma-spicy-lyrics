@@ -68,6 +68,8 @@ Item {
     property int karaokeDelayMs: 0
     property int karaokePid: 0
     property string karaokeCmd: ""
+    property bool karaokeUsedFallback: false
+    property string karaokeProbeCmd: ""
     property var karaokeSocket: null
     readonly property string karaokeTip: {
         switch (karaokeState) {
@@ -949,6 +951,7 @@ Item {
             replaceSocket(root.karaokeSocket, webSocket);
             root.karaokeSocket = webSocket;
             root.karaokePid = Math.floor(Number(msg.pid)) || 0;
+            root.karaokeUsedFallback = Boolean(msg.fallback);
             break;
         case "karaoke":
             if (webSocket === root.karaokeSocket) {
@@ -971,9 +974,7 @@ Item {
         }
         if (root.karaokeSocket === webSocket) {
             root.karaokeSocket = null;
-            if (root.karaokeState !== "error") {
-                root.karaokeState = "off";
-            }
+            finishKaraokeStop();
         }
         if (root.mprisSocket === webSocket) {
             root.mprisSocket = null;
@@ -1077,7 +1078,7 @@ Item {
         flushOffsetSave();
         stopBridge();
         stopSpotify();
-        stopKaraoke();
+        stopKaraoke(true);
     }
 
     onKaraokeWantedChanged: restartLater(karaokeTimer, 50)
@@ -1085,7 +1086,15 @@ Item {
     onKaraokeEngineChanged: if (karaokeWanted) restartLater(karaokeTimer, 300)
 
     function startKaraoke() {
-        stopKaraoke();
+        if (karaokeStopTimer.running) {
+            return; // previous daemon is fading out; finishKaraokeStop() will relaunch
+        }
+        if (root.karaokeSocket || root.karaokePid > 0) {
+            stopKaraoke(false);
+            if (karaokeStopTimer.running) {
+                return;
+            }
+        }
         if (!root.karaokeWanted || root.serverUrl === "") {
             return;
         }
@@ -1097,23 +1106,61 @@ Item {
             + " --engine " + shellQuote(root.karaokeEngine);
         const launch = py === "" ? "python3" + args
             : "if [ -x " + shellQuote(py) + " ]; then " + shellQuote(py) + args
-              + "; else python3" + args + "; fi";
+              + "; else python3" + args + " --fallback; fi";
         root.karaokeState = "loading";
         root.karaokeMessage = "";
+        root.karaokeUsedFallback = false;
+        root.karaokeProbeCmd = "";
         root.karaokeCmd = uniqueCmd(launch);
         karaokeRunner.run(root.karaokeCmd);
     }
 
-    function stopKaraoke() {
+    function stopKaraoke(immediate) {
         root.karaokeCmd = "";
+        // Ask a running daemon to crossfade out and restore routing before exiting;
+        // karaokeStopTimer falls back to SIGTERM if it does not finish promptly.
+        if (!immediate && root.karaokeState === "running"
+            && root.karaokeSocket && root.karaokeSocket.status === WebSocket.Open) {
+            root.karaokeSocket.sendTextMessage(JSON.stringify({ type: "stop" }));
+            karaokeStopTimer.restart();
+            return;
+        }
+        forceStopKaraoke();
+    }
+
+    function forceStopKaraoke() {
+        karaokeStopTimer.stop();
         if (root.karaokeSocket) {
-            root.karaokeSocket.active = false; // it undoes its routing when the widget hangs up
+            const sock = root.karaokeSocket;
             root.karaokeSocket = null;
+            sock.active = false; // it undoes its routing when the widget hangs up
         }
         killHelper(root.karaokePid);
         root.karaokePid = 0;
         root.karaokeState = "off";
         root.karaokeEngineName = "";
+        root.karaokeUsedFallback = false;
+        root.karaokeProbeCmd = "";
+    }
+
+    function finishKaraokeStop() {
+        const wasStopping = karaokeStopTimer.running;
+        karaokeStopTimer.stop();
+        if (root.karaokeSocket) {
+            const sock = root.karaokeSocket;
+            root.karaokeSocket = null;
+            sock.active = false;
+        }
+        root.karaokePid = 0;
+        root.karaokeEngineName = "";
+        root.karaokeUsedFallback = false;
+        root.karaokeProbeCmd = "";
+        if (root.karaokeState !== "error") {
+            root.karaokeState = "off";
+        }
+        if (wasStopping && root.karaokeWanted && !root.stopping) {
+            startKaraoke();
+        }
     }
 
     function handleKaraoke(msg) {
@@ -1132,9 +1179,7 @@ Item {
             root.karaokeMessage = String(msg.message || "");
         }
         if (state === "stopped") {
-            if (root.karaokeState !== "error") {
-                root.karaokeState = "off";
-            }
+            finishKaraokeStop();
             return;
         }
         root.karaokeState = state;
@@ -1425,7 +1470,57 @@ Item {
 
     Timer {
         id: karaokeTimer
-        onTriggered: root.karaokeWanted ? root.startKaraoke() : root.stopKaraoke()
+        onTriggered: root.karaokeWanted ? root.startKaraoke() : root.stopKaraoke(false)
+    }
+
+    Timer {
+        id: karaokeStopTimer
+        interval: 1500
+        onTriggered: {
+            root.forceStopKaraoke();
+            if (root.karaokeWanted && !root.stopping) {
+                root.startKaraoke();
+            }
+        }
+    }
+
+    // Only active when karaoke fell back to python3 because the configured Python was
+    // missing at launch (e.g. drive unmounted). Rechecks every 15 s and gracefully
+    // restarts karaoke once the configured Python becomes executable.
+    Timer {
+        id: karaokeRecheckTimer
+        interval: 15000
+        repeat: true
+        running: root.karaokeWanted && !root.stopping
+            && root.karaokeState === "running"
+            && root.karaokeEngineName === "center"
+            && root.karaokeEngine !== "center"
+            && root.karaokeUsedFallback
+            && root.karaokePython.trim() !== ""
+            && !karaokeStopTimer.running
+        onTriggered: {
+            const py = root.karaokePython.trim();
+            if (py === "") {
+                return;
+            }
+            root.karaokeProbeCmd = root.uniqueCmd("test -x " + root.shellQuote(py));
+            karaokeProbeRunner.run(root.karaokeProbeCmd);
+        }
+    }
+
+    RunCommand {
+        id: karaokeProbeRunner
+        onExited: function(cmd, exitCode) {
+            if (root.stopping || cmd !== root.karaokeProbeCmd) {
+                return;
+            }
+            root.karaokeProbeCmd = "";
+            if (exitCode === 0 && root.karaokeWanted && root.karaokeUsedFallback
+                && root.karaokeEngineName === "center" && root.karaokeEngine !== "center") {
+                root.karaokeUsedFallback = false;
+                root.startKaraoke();
+            }
+        }
     }
 
     RunCommand {
