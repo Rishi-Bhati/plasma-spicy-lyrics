@@ -24,6 +24,10 @@ Item {
     readonly property int trackOffsetLimitMs: 30000
     readonly property int offsetMs: globalOffsetMs + trackOffsetMs
     readonly property double offsetNs: offsetMs * 1000000
+    // Karaoke plays the song this much later than the player reports it (see karaoke.py).
+    readonly property double audioLagNs: karaokeState === "running" ? karaokeDelayMs * 1000000 : 0
+    // Player position -> lyric clock.
+    readonly property double clockShiftNs: offsetNs - audioLagNs
     // Where the audio actually is (displayPosNs is the lyric clock, i.e. audio + offset).
     readonly property double audioPosNs: Math.max(0, displayPosNs - offsetNs)
     property double appliedOffsetNs: 0
@@ -50,6 +54,34 @@ Item {
     readonly property string spotifyScriptPath: toolPath("spotifyDirect.py")
     readonly property string fetchScriptPath: toolPath("lyricsFetch.py")
     readonly property string storeScriptPath: toolPath("lyricsStore.py")
+    readonly property string karaokeScriptPath: toolPath("karaoke.py")
+
+    // ---- Karaoke ----------------------------------------------------------------------------
+    // Vocals are taken out of the playing song live (tools/karaoke.py). Not saved: it is off
+    // again after a restart.
+    property bool karaokeWanted: false
+    property string karaokePython: ""       // a Python with torch + demucs; empty = python3
+    property string karaokeEngine: "auto"    // auto | demucs | center
+    property string karaokeState: "off"      // off | loading | waiting | running | error
+    property string karaokeEngineName: ""    // demucs-cuda | demucs-cpu | center
+    property string karaokeMessage: ""
+    property int karaokeDelayMs: 0
+    property int karaokePid: 0
+    property string karaokeCmd: ""
+    property var karaokeSocket: null
+    readonly property string karaokeTip: {
+        switch (karaokeState) {
+        case "loading": return i18n("Karaoke: starting the vocal remover");
+        case "waiting": return i18n("Karaoke: waiting for the player to play");
+        case "running":
+            return karaokeEngineName === "center"
+                ? i18n("Karaoke on (simple vocal cancelling). Click to turn off")
+                : i18n("Karaoke on: vocals removed on the GPU, lyrics follow %1 s later. Click to turn off",
+                       (karaokeDelayMs / 1000).toFixed(1));
+        case "error": return i18n("Karaoke failed: %1", karaokeMessage);
+        default: return i18n("Karaoke: take the vocals out of the song");
+        }
+    }
 
     // Any program (or web page) can open a connection to a local port. Only helpers that know this
     // key, which is part of the URL they are started with, are listened to.
@@ -209,6 +241,53 @@ Item {
 
     // ---- Lyric lines ------------------------------------------------------------------------
 
+    // Timed words of a line (or of its background vocals) as display tokens
+    function timedTokens(rawWords, timeNs, nextTimeNs) {
+        const realWords = [];
+        for (let j = 0; j < rawWords.length; j++) {
+            const w = rawWords[j];
+            if (Number(w.start) === -1 && Number(w.end) === -1) {
+                continue;
+            }
+            const rawStr = String(w.word || "");
+            const trimmed = rawStr.replace(/\s+$/, "");
+            if (trimmed === "") {
+                continue;
+            }
+            const nextIsSep = (j + 1 < rawWords.length)
+                && Number(rawWords[j + 1].start) === -1
+                && Number(rawWords[j + 1].end) === -1;
+            const hasSpaceAfter = /\s$/.test(rawStr) || (nextIsSep && !trimmed.endsWith("-"));
+            realWords.push({
+                text: censorText(trimmed),
+                startNs: Number(w.start ?? timeNs),
+                rawEndNs: Number(w.end || 0),
+                hasSpaceAfter: hasSpaceAfter
+            });
+        }
+
+        const tokens = [];
+        for (let k = 0; k < realWords.length; k++) {
+            const rw = realWords[k];
+            let endNs = rw.rawEndNs;
+            if (endNs <= rw.startNs) {
+                if (k + 1 < realWords.length && realWords[k + 1].startNs > rw.startNs) {
+                    endNs = realWords[k + 1].startNs;
+                } else {
+                    const maxTail = Math.max(280000000, Math.min(nextTimeNs - rw.startNs, 3500000000));
+                    endNs = rw.startNs + maxTail;
+                }
+            }
+            tokens.push({
+                text: rw.text,
+                startNs: rw.startNs,
+                endNs: Math.max(rw.startNs + 120000000, endNs),
+                hasSpaceAfter: rw.hasSpaceAfter && (k + 1 < realWords.length)
+            });
+        }
+        return tokens;
+    }
+
     function normalizeLines(rawLines, totalLengthNs) {
         if (!Array.isArray(rawLines) || rawLines.length === 0) {
             return { lines: [], hasWordSync: false };
@@ -226,50 +305,9 @@ Item {
             const lineText = censorText(String(item.line || "").trim());
             const rawWords = Array.isArray(item.words) ? item.words : [];
 
-            const realWords = [];
-            for (let j = 0; j < rawWords.length; j++) {
-                const w = rawWords[j];
-                if (Number(w.start) === -1 && Number(w.end) === -1) {
-                    continue;
-                }
-                const rawStr = String(w.word || "");
-                const trimmed = rawStr.replace(/\s+$/, "");
-                if (trimmed === "") {
-                    continue;
-                }
-                const nextIsSep = (j + 1 < rawWords.length)
-                    && Number(rawWords[j + 1].start) === -1
-                    && Number(rawWords[j + 1].end) === -1;
-                const hasSpaceAfter = /\s$/.test(rawStr) || (nextIsSep && !trimmed.endsWith("-"));
-                realWords.push({
-                    text: censorText(trimmed),
-                    startNs: Number(w.start ?? timeNs),
-                    rawEndNs: Number(w.end || 0),
-                    hasSpaceAfter: hasSpaceAfter
-                });
-            }
-
-            const tokens = [];
-            if (realWords.length > 0) {
+            const tokens = timedTokens(rawWords, timeNs, nextTimeNs);
+            if (tokens.length > 0) {
                 anyWordSync = true;
-                for (let k = 0; k < realWords.length; k++) {
-                    const rw = realWords[k];
-                    let endNs = rw.rawEndNs;
-                    if (endNs <= rw.startNs) {
-                        if (k + 1 < realWords.length && realWords[k + 1].startNs > rw.startNs) {
-                            endNs = realWords[k + 1].startNs;
-                        } else {
-                            const maxTail = Math.max(280000000, Math.min(nextTimeNs - rw.startNs, 3500000000));
-                            endNs = rw.startNs + maxTail;
-                        }
-                    }
-                    tokens.push({
-                        text: rw.text,
-                        startNs: rw.startNs,
-                        endNs: Math.max(rw.startNs + 120000000, endNs),
-                        hasSpaceAfter: rw.hasSpaceAfter && (k + 1 < realWords.length)
-                    });
-                }
             } else if (lineText !== "") {
                 // Line-synced fallback: span the full line window weighted by word length
                 const parts = lineText.split(/\s+/).filter(p => p.length > 0);
@@ -298,9 +336,15 @@ Item {
                 }
             }
 
-            const lineEndNs = tokens.length > 0
+            // Background vocals ("(ooh)", echoes): a smaller line of their own under the main one
+            const bgTokens = (tokens.length > 0 && Array.isArray(item.bg)) ? timedTokens(item.bg, timeNs, nextTimeNs) : [];
+
+            let lineEndNs = tokens.length > 0
                 ? Math.max(tokens[tokens.length - 1].endNs, Math.min(nextTimeNs, timeNs + 8000000000))
                 : nextTimeNs;
+            if (bgTokens.length > 0) {
+                lineEndNs = Math.max(lineEndNs, bgTokens[bgTokens.length - 1].endNs);
+            }
 
             out.push({
                 index: i,
@@ -308,7 +352,10 @@ Item {
                 nextTimeNs: nextTimeNs,
                 endNs: lineEndNs,
                 text: lineText,
-                tokens: tokens
+                tokens: tokens,
+                bgTokens: bgTokens,
+                // Duets: the second singer's lines sit on the right
+                opposite: Boolean(item.opposite)
             });
         }
 
@@ -374,9 +421,9 @@ Item {
 
     // Apply an offset change to the lyric clock right away (no glide), so the effect of every
     // nudge is visible immediately, also while paused.
-    onOffsetNsChanged: {
-        const d = root.offsetNs - root.appliedOffsetNs;
-        root.appliedOffsetNs = root.offsetNs;
+    onClockShiftNsChanged: {
+        const d = root.clockShiftNs - root.appliedOffsetNs;
+        root.appliedOffsetNs = root.clockShiftNs;
         if (d !== 0) {
             root.displayPosNs = root.displayPosNs + d;
             root.activeLineIndex = computeActiveLineIndex(root.displayPosNs);
@@ -485,12 +532,17 @@ Item {
         }
     }
 
-    // Where the audio is right now, from the player clock (not the smoothed display clock).
-    function liveAudioPosNs() {
+    // Where the player is right now, from its clock (not the smoothed display clock).
+    function livePlayerPosNs() {
         if (root.clockRunning) {
             return root.serverPosNs + (Date.now() - root.serverStampMs) * 1000000;
         }
-        return root.audioPosNs;
+        return root.audioPosNs + root.audioLagNs;
+    }
+
+    // What can be heard right now (behind the player while karaoke is on).
+    function liveAudioPosNs() {
+        return livePlayerPosNs() - root.audioLagNs;
     }
 
     // The line whose start is closest to what is on screen now (within 5 s), or -1.
@@ -690,7 +742,9 @@ Item {
             root.retrying = false;
             return;
         }
-        if (st.lines.length > 0 && st.provider !== "" && root.skipSources.indexOf(st.provider) < 0) {
+        // Showing the saved copy: fetch it fresh from every source and overwrite the save. Showing
+        // a fresh answer already: that source was turned down, try the next one.
+        if (st.lines.length > 0 && !st.fromStore && st.provider !== "" && root.skipSources.indexOf(st.provider) < 0) {
             root.skipSources = root.skipSources.concat([st.provider]);
         }
         startFetch(true);
@@ -848,8 +902,8 @@ Item {
     // Where the lyric clock should be now, according to the source.
     function expectedPosNs() {
         const run = root.clockRunning ? (Date.now() - root.serverStampMs) * 1000000 : 0;
-        const pos = root.serverPosNs + run + root.offsetNs;
-        return root.lengthNs > 0 ? Math.min(root.lengthNs + Math.max(0, root.offsetNs), pos) : pos;
+        const pos = root.serverPosNs + run + root.clockShiftNs;
+        return root.lengthNs > 0 ? Math.min(root.lengthNs + Math.max(0, root.clockShiftNs), pos) : pos;
     }
 
     function handleMessage(webSocket, msg) {
@@ -887,6 +941,20 @@ Item {
         case "lyrics":
             handleLyrics(msg);
             break;
+        case "karaoke_hello":
+            if (!root.karaokeWanted || root.karaokeCmd === "") {
+                webSocket.active = false; // turned off while it was starting: it cleans up and exits
+                break;
+            }
+            replaceSocket(root.karaokeSocket, webSocket);
+            root.karaokeSocket = webSocket;
+            root.karaokePid = Math.floor(Number(msg.pid)) || 0;
+            break;
+        case "karaoke":
+            if (webSocket === root.karaokeSocket) {
+                handleKaraoke(msg);
+            }
+            break;
         }
         root.connected = root.mprisSocket !== null || root.spotifySocket !== null;
     }
@@ -900,6 +968,12 @@ Item {
     function socketClosed(webSocket) {
         if (root.fetchSocket === webSocket) {
             root.fetchSocket = null;
+        }
+        if (root.karaokeSocket === webSocket) {
+            root.karaokeSocket = null;
+            if (root.karaokeState !== "error") {
+                root.karaokeState = "off";
+            }
         }
         if (root.mprisSocket === webSocket) {
             root.mprisSocket = null;
@@ -982,6 +1056,9 @@ Item {
     onServerUrlChanged: {
         restartLater(bridgeTimer, 20);
         restartLater(spotifyTimer, 40);
+        if (root.karaokeWanted) {
+            restartLater(karaokeTimer, 60);
+        }
     }
     onSpotifyEnabledChanged: restartLater(spotifyTimer, 200)
     onSpotifyClientIdChanged: restartLater(spotifyTimer, 200)
@@ -1000,6 +1077,67 @@ Item {
         flushOffsetSave();
         stopBridge();
         stopSpotify();
+        stopKaraoke();
+    }
+
+    onKaraokeWantedChanged: restartLater(karaokeTimer, 50)
+    onKaraokePythonChanged: if (karaokeWanted) restartLater(karaokeTimer, 300)
+    onKaraokeEngineChanged: if (karaokeWanted) restartLater(karaokeTimer, 300)
+
+    function startKaraoke() {
+        stopKaraoke();
+        if (!root.karaokeWanted || root.serverUrl === "") {
+            return;
+        }
+        // Use the configured Python when it exists. A configured path on a drive that is
+        // not mounted (or was removed) falls back to python3, which can still run the
+        // center engine instead of failing with "Python not found".
+        const py = root.karaokePython.trim();
+        const args = " " + shellQuote(karaokeScriptPath) + " " + shellQuote(root.serverUrl)
+            + " --engine " + shellQuote(root.karaokeEngine);
+        const launch = py === "" ? "python3" + args
+            : "if [ -x " + shellQuote(py) + " ]; then " + shellQuote(py) + args
+              + "; else python3" + args + "; fi";
+        root.karaokeState = "loading";
+        root.karaokeMessage = "";
+        root.karaokeCmd = uniqueCmd(launch);
+        karaokeRunner.run(root.karaokeCmd);
+    }
+
+    function stopKaraoke() {
+        root.karaokeCmd = "";
+        if (root.karaokeSocket) {
+            root.karaokeSocket.active = false; // it undoes its routing when the widget hangs up
+            root.karaokeSocket = null;
+        }
+        killHelper(root.karaokePid);
+        root.karaokePid = 0;
+        root.karaokeState = "off";
+        root.karaokeEngineName = "";
+    }
+
+    function handleKaraoke(msg) {
+        const state = String(msg.state || "");
+        if (msg.engine && state !== "loading") {
+            root.karaokeEngineName = String(msg.engine);
+        }
+        if (state === "running") {
+            // The measured delay wobbles by a few ms; only follow real changes.
+            const ms = Math.round(Number(msg.delayMs) || 0);
+            if (root.karaokeState !== "running" || Math.abs(ms - root.karaokeDelayMs) >= 15) {
+                root.karaokeDelayMs = ms;
+            }
+        }
+        if (state === "error") {
+            root.karaokeMessage = String(msg.message || "");
+        }
+        if (state === "stopped") {
+            if (root.karaokeState !== "error") {
+                root.karaokeState = "off";
+            }
+            return;
+        }
+        root.karaokeState = state;
     }
 
     // ---- Transport --------------------------------------------------------------------------
@@ -1045,11 +1183,22 @@ Item {
             return sendPlayerCmd(action, posMs);
         }
         root.lastSeekMs = Math.round(posMs || 0);
+        // Spotify (or Spotifast) playing this very song here: tell it directly, like its own
+        // buttons. Going through the Web API makes the round trip to Spotify and back, and the
+        // player restarts the next song from scratch (a short stop before it plays).
+        if (localPlaysSpotifyTrack() && sendPlayerCmd(action, posMs)) {
+            return true;
+        }
         return sendSpotifyCmd(action, posMs) || (localSpotify() && sendPlayerCmd(action, posMs));
     }
 
     function localSpotify() {
         return root.mprisState.trackId !== "" && isSpotifyMprisPlayer(root.mprisState.player);
+    }
+
+    function localPlaysSpotifyTrack() {
+        const a = root.mprisState, b = root.spotifyState;
+        return localSpotify() && a.title !== "" && a.title.toLowerCase() === String(b.title || "").toLowerCase();
     }
 
     function handleCmdResult(msg) {
@@ -1081,7 +1230,7 @@ Item {
         }
         const pause = root.isPlaying;
         if (pause && root.clockRunning) {
-            root.serverPosNs = liveAudioPosNs(); // stop right here
+            root.serverPosNs = livePlayerPosNs(); // stop right here
             root.serverStampMs = Date.now();
         }
         if (transport(pause ? "pause" : "play", 0)) {
@@ -1109,7 +1258,7 @@ Item {
         st.serverStampMs = Date.now();
         root.serverPosNs = posNs;
         root.serverStampMs = st.serverStampMs;
-        root.displayPosNs = posNs + root.offsetNs;
+        root.displayPosNs = posNs + root.clockShiftNs;
         root.activeLineIndex = computeActiveLineIndex(root.displayPosNs);
     }
 
@@ -1272,6 +1421,29 @@ Item {
 
     RunCommand {
         id: controlRunner
+    }
+
+    Timer {
+        id: karaokeTimer
+        onTriggered: root.karaokeWanted ? root.startKaraoke() : root.stopKaraoke()
+    }
+
+    RunCommand {
+        id: karaokeRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout, stderr) {
+            if (root.stopping || cmd !== root.karaokeCmd) {
+                return; // stopped on purpose
+            }
+            root.karaokeCmd = "";
+            root.karaokePid = 0;
+            if (root.karaokeState !== "error") {
+                root.karaokeState = "error";
+                const lines = String(stderr || "").trim().split("\n");
+                root.karaokeMessage = exitCode === 127
+                    ? "Karaoke Python not found: " + (root.karaokePython.trim() || "python3")
+                    : (lines[lines.length - 1] || "Karaoke stopped unexpectedly");
+            }
+        }
     }
 
     WebSocketServer {

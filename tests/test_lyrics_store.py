@@ -73,6 +73,14 @@ class CleanTitleTests(unittest.TestCase):
         self.assertEqual(store.spotify_id_from("Spotifast-abc-Title"), "")
 
 
+class ParseLrcTests(unittest.TestCase):
+    def test_syllables_join_into_words(self):
+        # Word-synced files time syllables separately: "un<..>derstand<..>ing" is one word.
+        lines, _ = store.parse_lrc("[00:01.00]<00:01.00>I <00:01.50>un<00:01.70>derstand<00:02.00>ing <00:02.50>you <00:03.00>")
+        self.assertEqual(lines[1]["line"], "I understanding you")
+        self.assertEqual([w["word"] for w in lines[1]["words"]], ["I ", "un", "derstand", "ing ", "you "])
+
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

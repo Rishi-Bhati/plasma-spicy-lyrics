@@ -15,6 +15,19 @@ Window {
     required property var mainRoot
     // A `value` from `themes` below — anything unknown falls back to the first (classic).
     property string cinemaTheme: "classic"
+    // Lyric text size of the Classic theme (persisted by main.qml, like the theme)
+    property real cinemaFontScale: 1.0
+    readonly property real minFontScale: 0.6
+    readonly property real maxFontScale: 2.0
+    signal fontScaleChangeRequested(real scale)
+
+    function setFontScale(scale) {
+        wakeControls();
+        const s = Math.round(Math.max(minFontScale, Math.min(maxFontScale, scale)) * 20) / 20;
+        if (Math.abs(s - cinemaFontScale) > 0.001) {
+            fontScaleChangeRequested(s);
+        }
+    }
     readonly property var themes: [
         { label: i18n("Classic"), sublabel: i18n("Album art + full lyrics"), value: "classic", component: classicThemeComponent },
         { label: i18n("Brat"), sublabel: i18n("Minimal — current word only"), value: "minimal", component: minimalThemeComponent },
@@ -200,11 +213,23 @@ Window {
                 const maxSec = win.backend.lengthNs > 0 ? (win.backend.lengthNs / 1000000000) : 1e9;
                 win.backend.seekToSeconds(Math.min(maxSec, (win.backend.audioPosNs / 1000000000) + 5));
                 event.accepted = true;
+            } else if (event.key === Qt.Key_K) {
+                win.backend.karaokeWanted = !win.backend.karaokeWanted;
+                event.accepted = true;
             } else if (event.key === Qt.Key_N) {
                 win.backend.nextTrack();
                 event.accepted = true;
             } else if (event.key === Qt.Key_P) {
                 win.backend.previousTrack();
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Plus || event.key === Qt.Key_Equal) {
+                win.setFontScale(win.cinemaFontScale + 0.1);
+                event.accepted = true;
+            } else if (event.key === Qt.Key_Minus || event.key === Qt.Key_Underscore) {
+                win.setFontScale(win.cinemaFontScale - 0.1);
+                event.accepted = true;
+            } else if (event.key === Qt.Key_0) {
+                win.setFontScale(1.0);
                 event.accepted = true;
             } else if (event.key === Qt.Key_F11 || event.key === Qt.Key_Q) {
                 win.closeCinema();
@@ -224,11 +249,13 @@ Window {
             sourceComponent: win.activeTheme.component
         }
 
-        // Mouse wheel anywhere = lyric timing nudge (up: lyrics earlier, down: later; Shift
-        // fine 10 ms, Ctrl coarse 250 ms). NoButton lets clicks and drags reach the theme.
+        // While the timing panel is open, the mouse wheel anywhere nudges the lyric timing (up:
+        // lyrics earlier, down: later; Shift fine 10 ms, Ctrl coarse 250 ms). Otherwise the wheel
+        // belongs to the theme, e.g. to scroll through the lyrics. NoButton lets clicks through.
         MouseArea {
             anchors.fill: parent
             z: 5
+            enabled: win.syncOpen
             acceptedButtons: Qt.NoButton
             onWheel: function(wheel) {
                 win.wheelNudge(wheel);
@@ -317,7 +344,7 @@ Window {
                     id: themeMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                     onClicked: {
                         win.wakeControls();
                         if (themePopup.visible) {
@@ -407,7 +434,7 @@ Window {
                                     id: themeDelegateMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
+                                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                                     onClicked: {
                                         win.setTheme(themeDelegate.modelData.value);
                                         themePopup.close();
@@ -458,7 +485,7 @@ Window {
                     id: syncChipMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                     onClicked: {
                         win.wakeControls();
                         if (win.syncOpen && win.syncPinned) {
@@ -471,6 +498,62 @@ Window {
 
                 ToolTip.visible: syncChipMouse.containsMouse
                 ToolTip.text: i18n("Lyric timing (O)")
+                ToolTip.delay: 300
+            }
+
+            // Karaoke (vocals out)
+            Rectangle {
+                width: karaokeChipRow.implicitWidth + 20
+                height: 34
+                radius: 17
+                color: win.chipFill(karaokeChipMouse.containsMouse || win.backend.karaokeWanted ? 0.24 : 0.12)
+                border.width: 1
+                border.color: win.backend.karaokeState === "error" ? Qt.rgba(1, 0.45, 0.4, 0.7) : win.chipFill(0.16)
+                Behavior on color { ColorAnimation { duration: 120 } }
+
+                Row {
+                    id: karaokeChipRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Kirigami.Icon {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 16
+                        height: 16
+                        source: "audio-input-microphone-symbolic"
+                        color: win.chipInk
+                        SequentialAnimation on opacity {
+                            running: win.backend.karaokeState === "loading" || win.backend.karaokeState === "waiting"
+                            loops: Animation.Infinite
+                            onRunningChanged: if (!running) parent.opacity = 1
+                            NumberAnimation { to: 0.3; duration: 600; easing.type: Easing.InOutSine }
+                            NumberAnimation { to: 1.0; duration: 600; easing.type: Easing.InOutSine }
+                        }
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: win.backend.karaokeState === "running" ? i18n("Karaoke on") : i18n("Karaoke")
+                        color: win.chipInk
+                        font.family: "Noto Sans"
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+                }
+
+                MouseArea {
+                    id: karaokeChipMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
+                    onClicked: {
+                        win.wakeControls();
+                        win.backend.karaokeWanted = !win.backend.karaokeWanted;
+                    }
+                }
+
+                ToolTip.visible: karaokeChipMouse.containsMouse
+                ToolTip.text: win.backend.karaokeTip + " (K)"
                 ToolTip.delay: 300
             }
 
@@ -509,7 +592,7 @@ Window {
                     id: topRetryMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                     onClicked: {
                         win.wakeControls();
                         win.backend.retrySync();
@@ -558,7 +641,7 @@ Window {
                     id: exitMouse
                     anchors.fill: parent
                     hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                     onClicked: win.closeCinema()
                 }
             }
@@ -572,6 +655,10 @@ Window {
                 backend: win.backend
                 controlsActive: win.controlsActive
                 inInterlude: win.inInterlude
+                fontScale: win.cinemaFontScale
+                minFontScale: win.minFontScale
+                maxFontScale: win.maxFontScale
+                onFontScaleRequested: function(scale) { win.setFontScale(scale); }
                 onCloseRequested: win.closeCinema()
                 onWakeRequested: win.wakeControls()
             }

@@ -48,6 +48,8 @@ PlasmoidItem {
         saveLyrics: Plasmoid.configuration.saveLyrics
         lyricsSaveDir: Plasmoid.configuration.lyricsSaveDir
         maxFps: Plasmoid.configuration.maxFps
+        karaokePython: Plasmoid.configuration.karaokePython
+        karaokeEngine: Plasmoid.configuration.karaokeEngine
         // Each view knows whether anybody can see it
         animationNeeded: main.cinemaOpen
             || Boolean(main.compactRepresentationItem && main.compactRepresentationItem.live)
@@ -61,6 +63,10 @@ PlasmoidItem {
             backend: main.backend
             mainRoot: main
             cinemaTheme: Plasmoid.configuration.cinemaTheme
+            cinemaFontScale: Plasmoid.configuration.cinemaFontScale
+            onFontScaleChangeRequested: function(scale) {
+                Plasmoid.configuration.cinemaFontScale = scale;
+            }
             // Theme picker in the full-screen window: persist the choice so
             // settings and the window stay in sync (and it survives restarts).
             onThemeChangeRequested: function(theme) {

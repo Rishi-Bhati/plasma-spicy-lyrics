@@ -347,7 +347,7 @@ Item {
                 height: buttons.cell
                 x: buttons.cell * index
                 hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
+                cursorShape: root.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                 onContainsMouseChanged: {
                     if (containsMouse) {
                         buttons.hovered = index;

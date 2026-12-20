@@ -24,6 +24,8 @@ Item {
     property color litColor: "#ffffff"
     property color accentColor: "#ffffff"
     property bool singleLine: false
+    // Wrapped lines: rows flush right instead of left (the second singer of a duet)
+    property bool alignRight: false
     property real maxWidth: 380
     property bool enableGlow: true
     // Have the textures ready while the line is still idle, so activating it costs nothing
@@ -69,8 +71,10 @@ Item {
         const f = s1 > s0 ? clamp01((displayPosNs - s0) / (s1 - s0)) : 1;
         return c[i] + (c[i + 1] - c[i]) * f;
     }
-    readonly property real contentWidth: singleLine ? singleRow.implicitWidth : multiFlow.implicitWidth
-    readonly property real contentHeight: singleLine ? singleRow.implicitHeight : multiFlow.implicitHeight
+    readonly property real contentWidth: singleLine ? singleRow.implicitWidth : flowLayout.width
+    readonly property real contentHeight: singleLine ? singleRow.implicitHeight : flowLayout.height
+    // Left edge of the wrapped text inside maxWidth (not 0 when it is flush right)
+    readonly property real contentX: singleLine ? 0 : flowLayout.left
 
     // Time as seen by the words. Constant for inactive lines so they cost nothing per frame.
     readonly property double pos: lineActive ? displayPosNs : (isPastLine ? 1e18 : -1e18)
@@ -140,6 +144,8 @@ Item {
             const nextStart = (i + 1 < toks.length) ? Number(toks[i + 1].startNs || endNs) : endNs + root.maxTailNs;
             const tailNs = Math.max(0, Math.min(nextStart - endNs, (endNs - startNs) * 0.2, root.maxTailNs));
             out.push({
+                i: i,
+                space: !!tk.hasSpaceAfter,
                 text: text,
                 startNs: startNs,
                 endNs: endNs,
@@ -154,18 +160,98 @@ Item {
         return out;
     }
 
+    // Syllables of one word ("un", "derstand", "ing") are separate tokens with no space between
+    // them. They are laid out together in one Row, so a wrapping line never splits a word.
+    readonly property var wordGroups: {
+        const groups = [];
+        let cur = [];
+        const ws = words;
+        for (let i = 0; i < ws.length; i++) {
+            cur.push(ws[i]);
+            if (ws[i].space || i === ws.length - 1) {
+                groups.push(cur);
+                cur = [];
+            }
+        }
+        return groups;
+    }
+
+    // Wraps whole words into rows no wider than maxWidth and places each row left, right
+    // (alignRight) or mirrored for right-to-left scripts.
+    readonly property var flowLayout: {
+        const groups = wordGroups;
+        const maxW = Math.max(1, maxWidth);
+        const spaceW = fm.advanceWidth(" ");
+        const h = fm.height;
+        const rows = [];
+        let row = null;
+        for (let g = 0; g < groups.length; g++) {
+            let w = 0;
+            for (let k = 0; k < groups[g].length; k++) {
+                w += groups[g][k].width;
+            }
+            const last = groups[g][groups[g].length - 1];
+            const inkW = w - (last && last.space ? spaceW : 0); // a row does not end in a space
+            if (!row || (row.items.length > 0 && row.w + inkW > maxW)) {
+                row = { items: [], w: 0, ink: 0 };
+                rows.push(row);
+            }
+            row.items.push({ g: g, x: row.w, w: w });
+            row.ink = row.w + inkW;
+            row.w += w;
+        }
+        const pos = [];
+        let widest = 0;
+        for (let r = 0; r < rows.length; r++) {
+            widest = Math.max(widest, rows[r].ink);
+        }
+        let left = maxW;
+        for (let r = 0; r < rows.length; r++) {
+            const rw = rows[r];
+            const shift = alignRight ? maxW - rw.ink : 0;
+            left = Math.min(left, shift);
+            for (let k = 0; k < rw.items.length; k++) {
+                const it = rw.items[k];
+                const x = rightToLeft ? (alignRight ? rw.ink - it.x - it.w : maxW - it.x - it.w) : shift + it.x;
+                pos[it.g] = { x: x, y: r * h };
+            }
+        }
+        if (rightToLeft) {
+            left = alignRight ? 0 : maxW - widest;
+        }
+        return { pos: pos, width: widest, height: rows.length * h, left: rows.length > 0 ? left : 0 };
+    }
+
+    // Word delegates by token index (they live in nested Rows, so no single Repeater has them all)
+    property var wordItems: []
+
     function updateCenters() {
-        const rep = singleLine ? singleRepeater : flowRepeater;
         const out = [];
-        for (let i = 0; rep && i < rep.count; i++) {
-            const item = rep.itemAt(i);
-            out.push(item ? item.x + item.width * 0.5 : 0);
+        for (let i = 0; i < words.length; i++) {
+            const item = wordItems[i];
+            out.push(item ? item.mapToItem(root, item.width * 0.5, 0).x : 0);
         }
         root.wordCenters = out;
     }
 
+    // Index of the token under a point in this item's coordinates, or -1.
+    function tokenIndexAt(px, py) {
+        for (let i = 0; i < words.length; i++) {
+            const item = wordItems[i];
+            if (!item) {
+                continue;
+            }
+            const p = item.mapToItem(root, 0, 0);
+            if (px >= p.x && px < p.x + item.width && py >= p.y && py < p.y + item.height) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     onWordsChanged: Qt.callLater(updateCenters)
     onContentWidthChanged: Qt.callLater(updateCenters)
+    onFlowLayoutChanged: Qt.callLater(updateCenters)
 
     Component {
         id: wordDelegate
@@ -195,6 +281,12 @@ Item {
 
             width: d.width
             height: d.height
+            Component.onCompleted: root.wordItems[d.i] = word
+            Component.onDestruction: {
+                if (root.wordItems[d.i] === word) {
+                    root.wordItems[d.i] = null;
+                }
+            }
             readonly property real textX: root.rightToLeft ? d.width - d.textW : 0 // the space comes after
 
             Text {
@@ -285,17 +377,28 @@ Item {
         }
     }
 
-    Flow {
+    Item {
         id: multiFlow
         visible: !root.singleLine
         width: root.maxWidth
-        spacing: 0
-        layoutDirection: root.rightToLeft ? Qt.RightToLeft : Qt.LeftToRight
+        height: root.flowLayout.height
 
         Repeater {
             id: flowRepeater
-            model: !root.singleLine ? root.words : []
-            delegate: wordDelegate
+            model: !root.singleLine ? root.wordGroups : []
+            delegate: Row {
+                required property var modelData
+                required property int index
+                readonly property var p: root.flowLayout.pos[index] || ({ x: 0, y: 0 })
+                x: p.x
+                y: p.y
+                spacing: 0
+                layoutDirection: root.rightToLeft ? Qt.RightToLeft : Qt.LeftToRight
+                Repeater {
+                    model: parent.modelData
+                    delegate: wordDelegate
+                }
+            }
         }
     }
 }

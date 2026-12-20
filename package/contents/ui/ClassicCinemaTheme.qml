@@ -14,8 +14,23 @@ Item {
     property bool inInterlude: false
     property bool autoFollow: true
 
+    // Lyric text size, 1.0 = default. Owned by the window (saved in the widget settings).
+    property real fontScale: 1.0
+    property real minFontScale: 0.6
+    property real maxFontScale: 2.0
+    // Spicy Lyrics cinema size: about 3.1% of the screen width (59 px at 1920), 100% = that
+    // Any line sung by the second singer: lines of both sides then keep clear of each other
+    readonly property bool hasDuet: (backend.lines || []).some(l => !!l.opposite)
+    readonly property int lyricFontSize: Math.round(Math.max(28, Math.min(72, width * 0.031)) * fontScale)
+
     signal closeRequested()
     signal wakeRequested()
+    signal fontScaleRequested(real scale)
+
+    onFontScaleChanged: {
+        sizeToast.show();
+        Qt.callLater(scrollToActive);
+    }
 
     function wakeControls() {
         wakeRequested();
@@ -34,6 +49,7 @@ Item {
         if (!autoFollow || backend.lines.length === 0) {
             return;
         }
+        wheelScroller.stop();
         cinemaLyricsList.currentIndex = Math.max(0, backend.activeLineIndex);
     }
 
@@ -62,123 +78,150 @@ Item {
 
     Timer {
         id: resumeSyncTimer
-        interval: 5500
+        // Spicy Lyrics: follow the song again 0.75 s after the last scroll, but only if the line
+        // being sung is still on screen. Scrolled away from it, the Resume Sync pill brings it back.
+        interval: 750
         repeat: false
         onTriggered: {
-            root.autoFollow = true;
-            root.scrollToActive();
+            if (cinemaLyricsList.gliding || cinemaLyricsList.moving) {
+                restart();
+            } else if (cinemaLyricsList.activeInView()) {
+                root.autoFollow = true;
+                root.scrollToActive();
+            }
         }
     }
 
-    // Animated blurred album-art mesh backdrop (Spicetify Spicy Lyrics / Beautiful Lyrics style)
+    readonly property string uiFont: "Noto Sans"
+    // Pointer shape for clickable things: hidden like the rest of the cursor while idle
+    readonly property int pointer: controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
+
+    // Vivid album-art backdrop in the spirit of Spicy Lyrics: the cover, blurred and pushed to
+    // rich saturation, fills the whole screen and slowly swirls; it is only lightly darkened.
     Item {
         id: ambientBackdrop
         anchors.fill: parent
         clip: true
 
-        // The cover, blurred once at thumbnail size. What turns on screen is a plain picture.
+        readonly property bool hasArt: root.backend.coverUrl !== "" && artSource.status === Image.Ready
+        readonly property real diag: Math.sqrt(width * width + height * height)
+
+        Rectangle {
+            anchors.fill: parent
+            color: "#121216"
+        }
+
         Image {
             id: artSource
-            width: 256
-            height: 256
+            width: 128
+            height: 128
             source: root.backend.coverUrl
-            sourceSize: Qt.size(256, 256)
+            sourceSize: Qt.size(128, 128)
             fillMode: Image.PreserveAspectCrop
             asynchronous: true
             visible: false
         }
 
-        component Orb: Item {
-            id: orb
-            property real span: 1.15 // relative to the longer side of the screen
-            property alias saturation: blurred.saturation
-            property alias brightness: blurred.brightness
-            property real secondsPerTurn: 46 // negative = the other way round
-            width: Math.max(root.width, root.height) * span * thumb.width / artSource.width
+        // Blurred and graded once at thumbnail size; what moves on screen are plain textures.
+        Item {
+            id: thumb
+            width: artSource.width + 2 * graded.blurMax
             height: width
-            anchors.centerIn: parent
-            visible: root.backend.coverUrl !== ""
-            rotation: root.turned / secondsPerTurn * 360
-
-            Item {
-                id: thumb
-                // Room for the blur to fade out, so that the turning picture has no edges
-                width: artSource.width + 2 * blurred.blurMax
-                height: width
-                visible: false
-                layer.enabled: true
-                layer.smooth: true
-                MultiEffect {
-                    id: blurred
-                    anchors.centerIn: parent
-                    width: artSource.width
-                    height: artSource.height
-                    source: artSource
-                    blurEnabled: true
-                    blur: 1.0
-                    blurMax: 32
-                }
+            visible: false
+            layer.enabled: true
+            layer.smooth: true
+            MultiEffect {
+                id: graded
+                anchors.centerIn: parent
+                width: artSource.width
+                height: artSource.height
+                source: artSource
+                blurEnabled: true
+                blur: 1.0
+                blurMax: 32
+                saturation: 1.0
+                contrast: 0.15
+                brightness: -0.02
             }
-            ShaderEffectSource {
+        }
+
+        // A second saturation pass: one MultiEffect tops out near 2x, Spicy Lyrics uses 2.5x.
+        Item {
+            id: vivid
+            width: thumb.width
+            height: thumb.height
+            visible: false
+            layer.enabled: true
+            layer.smooth: true
+            MultiEffect {
                 anchors.fill: parent
-                sourceItem: thumb
-                smooth: true
+                source: thumb
+                saturation: 0.55
             }
         }
 
-        Orb {
-            anchors.horizontalCenterOffset: -parent.width * 0.16
-            anchors.verticalCenterOffset: -parent.height * 0.10
-            saturation: 1.15
-            brightness: -0.28
-            opacity: 0.44
+        component Swirl: ShaderEffectSource {
+            property real span: 1.0         // relative to the screen diagonal
+            property real secondsPerTurn: 60 // negative = the other way round
+            property real dx: 0
+            property real dy: 0
+            sourceItem: vivid
+            smooth: true
+            width: ambientBackdrop.diag * span
+            height: width
+            x: (ambientBackdrop.width - width) / 2 + ambientBackdrop.width * dx
+            y: (ambientBackdrop.height - height) / 2 + ambientBackdrop.height * dy
+            rotation: root.turned / secondsPerTurn * 360
+            visible: ambientBackdrop.hasArt
+            Behavior on opacity { NumberAnimation { duration: 900 } }
         }
 
-        Orb {
-            span: 1.05
-            anchors.horizontalCenterOffset: parent.width * 0.18
-            anchors.verticalCenterOffset: parent.height * 0.14
-            secondsPerTurn: -58
-            saturation: 1.05
-            brightness: -0.34
-            opacity: 0.30
-        }
+        // Solid base: the soft rim of the blurred thumbnail stays off screen.
+        Swirl { span: 2.6; secondsPerTurn: 140 }
+        Swirl { span: 1.25; secondsPerTurn: -70; dx: -0.22; dy: -0.18; opacity: 0.9 }
+        Swirl { span: 1.05; secondsPerTurn: 52; dx: 0.26; dy: 0.22; opacity: 0.8 }
+        Swirl { span: 0.8; secondsPerTurn: -38; dx: 0.05; dy: -0.05; opacity: 0.55 }
 
-        // Deep cinema vignette keeping white lyrics ultra-legible
+        // Light grade for legibility (Spicy Lyrics uses brightness 0.65, no heavy vignette)
+        Rectangle {
+            anchors.fill: parent
+            color: Qt.rgba(0, 0, 0, ambientBackdrop.hasArt ? 0.24 : 0.0)
+        }
         Rectangle {
             anchors.fill: parent
             gradient: Gradient {
-                GradientStop { position: 0.0; color: Qt.rgba(0.02, 0.03, 0.05, 0.56) }
-                GradientStop { position: 0.5; color: Qt.rgba(0.02, 0.03, 0.05, 0.44) }
-                GradientStop { position: 1.0; color: Qt.rgba(0.02, 0.03, 0.05, 0.72) }
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: Qt.rgba(0, 0, 0, 0.10) }
+                GradientStop { position: 0.5; color: "transparent" }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0.06) }
             }
         }
     }
 
-    // Main Split Cinema Stage
+    // Main split stage: cover + track info on the left, lyrics on the right
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: Math.max(36, Math.round(parent.width * 0.06))
-        anchors.rightMargin: Math.max(36, Math.round(parent.width * 0.05))
-        anchors.topMargin: Math.max(28, Math.round(parent.height * 0.05))
-        anchors.bottomMargin: Math.max(28, Math.round(parent.height * 0.05))
-        spacing: Math.max(36, Math.round(parent.width * 0.05))
+        anchors.leftMargin: Math.round(parent.width * 0.07)
+        anchors.rightMargin: Math.round(parent.width * 0.04)
+        anchors.topMargin: 0
+        anchors.bottomMargin: 0
+        spacing: Math.round(parent.width * 0.05)
 
-        // Left Column: Album Art + Track Meta + Minimal Transport Controls
+        // Left column: cover, progress, title / artist, transport (shown with the controls)
         Item {
-            Layout.preferredWidth: Math.min(400, Math.max(260, Math.round(root.width * 0.31)))
+            id: leftCol
+            Layout.preferredWidth: Math.round(Math.min(root.width * 0.34, root.height * 0.62))
             Layout.fillHeight: true
 
             ColumnLayout {
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.left: parent.left
                 anchors.right: parent.right
-                spacing: 18
+                spacing: 0
 
-                // Album Art with soft glow
                 Item {
                     id: coverBox
-                    readonly property real artSize: Math.min(parent.width, Math.max(220, Math.round(root.height * 0.36)))
+                    readonly property real artSize: Math.min(leftCol.width, Math.round(root.height * 0.5))
                     Layout.preferredWidth: artSize
                     Layout.preferredHeight: artSize
                     Layout.alignment: Qt.AlignHCenter
@@ -187,6 +230,7 @@ Item {
                         id: coverImg
                         anchors.fill: parent
                         source: root.backend.coverUrl
+                        sourceSize: Qt.size(640, 640)
                         fillMode: Image.PreserveAspectCrop
                         asynchronous: true
                         visible: false
@@ -195,21 +239,19 @@ Item {
                     Rectangle {
                         id: coverMask
                         anchors.fill: parent
-                        radius: 18
+                        radius: Math.round(coverBox.artSize * 0.025)
                         visible: false
                         layer.enabled: true
                     }
 
-                    // Soft ambient shadow behind cover
                     MultiEffect {
                         anchors.fill: coverRendered
                         source: coverRendered
                         visible: root.backend.coverUrl !== ""
                         shadowEnabled: true
-                        shadowColor: Qt.rgba(0, 0, 0, 0.65)
+                        shadowColor: Qt.rgba(0, 0, 0, 0.55)
                         shadowBlur: 1.0
-                        shadowVerticalOffset: 10
-                        shadowHorizontalOffset: 0
+                        shadowVerticalOffset: 14
                     }
 
                     MultiEffect {
@@ -223,9 +265,9 @@ Item {
 
                     Rectangle {
                         anchors.fill: parent
-                        radius: 18
+                        radius: coverMask.radius
                         visible: root.backend.coverUrl === ""
-                        color: Qt.rgba(1, 1, 1, 0.07)
+                        color: Qt.rgba(1, 1, 1, 0.08)
                         border.width: 1
                         border.color: Qt.rgba(1, 1, 1, 0.12)
                         Kirigami.Icon {
@@ -238,89 +280,26 @@ Item {
                     }
                 }
 
-                // Track title + artist + status pill
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 6
+                // Progress: time | bar | time, the width of the cover
+                RowLayout {
+                    Layout.preferredWidth: coverBox.artSize
+                    Layout.maximumWidth: coverBox.artSize
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: Math.round(root.height * 0.022)
+                    spacing: 12
 
                     Text {
-                        Layout.fillWidth: true
-                        text: root.backend.title !== "" ? root.backend.title : i18n("No active music")
-                        textFormat: Text.PlainText
-                        color: "#ffffff"
-                        font.family: "Noto Sans"
-                        font.pixelSize: Math.max(20, Math.min(28, Math.round(root.height * 0.028)))
-                        font.weight: Font.Bold
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 2
-                        elide: Text.ElideRight
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        visible: root.backend.artistsDisplay !== ""
-                        text: root.backend.artistsDisplay
-                        textFormat: Text.PlainText
-                        color: Qt.rgba(1, 1, 1, 0.72)
-                        font.family: "Noto Sans"
-                        font.pixelSize: Math.max(14, Math.min(18, Math.round(root.height * 0.018)))
+                        color: Qt.rgba(1, 1, 1, 0.75)
+                        font.family: root.uiFont
+                        font.pixelSize: 13
                         font.weight: Font.Medium
-                        wrapMode: Text.Wrap
-                        maximumLineCount: 2
-                        elide: Text.ElideRight
-                    }
-
-                    RowLayout {
-                        spacing: 6
-                        visible: root.backend.hasTrack || root.backend.spotifyAuthNeeded
-
-                        Rectangle {
-                            width: 6
-                            height: 6
-                            radius: 3
-                            visible: root.backend.hasTrack
-                            color: (root.backend.offline && root.backend.lines.length === 0) ? "#f87171" : "#ffffff"
-                        }
-
-                        Text {
-                            font.family: "Noto Sans"
-                            font.pixelSize: 10
-                            font.weight: Font.Bold
-                            font.letterSpacing: 0.7
-                            color: (root.backend.offline && root.backend.lines.length === 0) ? "#fca5a5" : Qt.rgba(1, 1, 1, 0.68)
-                            text: {
-                                if (!root.backend.hasTrack) {
-                                    return root.backend.spotifyAuthNeeded ? "AUTH" : "";
-                                }
-                                if (root.backend.retrying || root.backend.alt === "getting") return "SYNCING";
-                                if (root.backend.lines.length === 0) {
-                                    if (root.backend.offline) return "OFFLINE";
-                                    if (root.backend.alt === "no_lyric") return "NO LYRICS";
-                                }
-                                let mode = root.backend.hasWordSync ? "WORD" : "LINE";
-                                if (root.backend.fromStore) mode = "SAVED • " + mode;
-                                if (root.backend.offline) mode = "OFFLINE • " + mode;
-                                return root.backend.activeSource === "spotify" ? ("SPOTIFY • " + mode) : mode;
-                            }
-                        }
-                    }
-                }
-
-                // Seek Bar & Transport Controls (calmly dim when idle, bright on hover/activity)
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    opacity: (root.controlsActive || seekMouse.containsMouse || controlsHover.hovered) ? 0.96 : 0.34
-                    Behavior on opacity { NumberAnimation { duration: 350; easing.type: Easing.OutCubic } }
-
-                    HoverHandler {
-                        id: controlsHover
+                        text: root.backend.formatTimeNs(root.backend.audioPosNs)
                     }
 
                     Item {
                         id: cinemaSeekBar
                         Layout.fillWidth: true
-                        height: 16
+                        height: 18
 
                         readonly property real ratio: root.backend.lengthNs > 0
                             ? Math.max(0, Math.min(1, root.backend.audioPosNs / root.backend.lengthNs))
@@ -329,10 +308,10 @@ Item {
                         Rectangle {
                             anchors.verticalCenter: parent.verticalCenter
                             width: parent.width
-                            height: seekMouse.containsMouse ? 6 : 4
+                            height: seekMouse.containsMouse ? 8 : 5
                             radius: height / 2
-                            color: Qt.rgba(1, 1, 1, 0.18)
-                            Behavior on height { NumberAnimation { duration: 120 } }
+                            color: Qt.rgba(1, 1, 1, 0.25)
+                            Behavior on height { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
 
                             Rectangle {
                                 width: parent.width * cinemaSeekBar.ratio
@@ -342,22 +321,12 @@ Item {
                             }
                         }
 
-                        Rectangle {
-                            visible: seekMouse.containsMouse && root.backend.lengthNs > 0
-                            width: 12
-                            height: 12
-                            radius: 6
-                            color: "#ffffff"
-                            anchors.verticalCenter: parent.verticalCenter
-                            x: Math.max(0, Math.min(parent.width - width, parent.width * cinemaSeekBar.ratio - width / 2))
-                        }
-
                         MouseArea {
                             id: seekMouse
                             anchors.fill: parent
                             hoverEnabled: true
                             enabled: root.backend.lengthNs > 0
-                            cursorShape: Qt.PointingHandCursor
+                            cursorShape: root.pointer
                             onClicked: function(mouse) {
                                 root.wakeControls();
                                 const frac = Math.max(0, Math.min(1, mouse.x / width));
@@ -366,104 +335,152 @@ Item {
                         }
                     }
 
-                    Item {
-                        Layout.fillWidth: true
-                        height: 40
+                    Text {
+                        color: Qt.rgba(1, 1, 1, 0.75)
+                        font.family: root.uiFont
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                        text: root.backend.formatTimeNs(root.backend.lengthNs)
+                    }
+                }
 
-                        Text {
-                            anchors.left: parent.left
+                Text {
+                    Layout.preferredWidth: coverBox.artSize
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: Math.round(root.height * 0.022)
+                    horizontalAlignment: Text.AlignHCenter
+                    text: root.backend.title !== "" ? root.backend.title : i18n("No active music")
+                    textFormat: Text.PlainText
+                    color: "#ffffff"
+                    font.family: root.uiFont
+                    font.pixelSize: Math.max(20, Math.min(34, Math.round(root.height * 0.032)))
+                    font.weight: Font.Bold
+                                        wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+
+                Text {
+                    Layout.preferredWidth: coverBox.artSize
+                    Layout.alignment: Qt.AlignHCenter
+                    Layout.topMargin: 4
+                    horizontalAlignment: Text.AlignHCenter
+                    visible: root.backend.artistsDisplay !== ""
+                    text: root.backend.artistsDisplay
+                    textFormat: Text.PlainText
+                    color: Qt.rgba(1, 1, 1, 0.72)
+                    font.family: root.uiFont
+                    font.pixelSize: Math.max(15, Math.min(22, Math.round(root.height * 0.021)))
+                    font.weight: Font.Medium
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                }
+
+                // Transport + lyric source, visible while the controls are awake
+                Item {
+                    Layout.preferredWidth: coverBox.artSize
+                    Layout.preferredHeight: 92
+                    Layout.alignment: Qt.AlignHCenter
+                    opacity: (root.controlsActive || transportHover.hovered) ? 1.0 : 0.0
+                    Behavior on opacity { NumberAnimation { duration: 400; easing.type: Easing.OutCubic } }
+
+                    HoverHandler { id: transportHover }
+
+                    Row {
+                        id: transportRow
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.top: parent.top
+                        anchors.topMargin: 14
+                        spacing: 26
+
+                        component TransportButton: Item {
+                            id: tb
+                            property string icon
+                            signal activated()
+                            width: 40
+                            height: 40
                             anchors.verticalCenter: parent.verticalCenter
-                            color: Qt.rgba(1, 1, 1, 0.62)
-                            font.family: "Noto Sans"
-                            font.pixelSize: 11
-                            text: root.backend.formatTimeNs(root.backend.audioPosNs)
-                        }
-
-                        Row {
-                            anchors.centerIn: parent
-                            spacing: 20
-
-                            Item {
-                                width: 34
-                                height: 34
-                                anchors.verticalCenter: parent.verticalCenter
-                                Kirigami.Icon {
-                                    anchors.centerIn: parent
-                                    width: 22
-                                    height: 22
-                                    source: "media-skip-backward"
-                                    color: prevMouse.containsMouse ? "#ffffff" : Qt.rgba(1, 1, 1, 0.80)
-                                }
-                                MouseArea {
-                                    id: prevMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        root.wakeControls();
-                                        root.backend.previousTrack();
-                                    }
-                                }
+                            Kirigami.Icon {
+                                anchors.centerIn: parent
+                                width: 24
+                                height: 24
+                                source: tb.icon
+                                color: tbMouse.containsMouse ? "#ffffff" : Qt.rgba(1, 1, 1, 0.82)
                             }
-
-                            Rectangle {
-                                width: 42
-                                height: 42
-                                radius: 21
-                                color: Qt.rgba(1, 1, 1, playMouse.containsMouse ? 1.0 : 0.90)
-                                Behavior on color { ColorAnimation { duration: 120 } }
-
-                                Kirigami.Icon {
-                                    anchors.centerIn: parent
-                                    width: 22
-                                    height: 22
-                                    source: root.backend.isPlaying ? "media-playback-pause" : "media-playback-start"
-                                    color: "#091014"
-                                }
-
-                                MouseArea {
-                                    id: playMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        root.wakeControls();
-                                        root.backend.playPause();
-                                    }
-                                }
-                            }
-
-                            Item {
-                                width: 34
-                                height: 34
-                                anchors.verticalCenter: parent.verticalCenter
-                                Kirigami.Icon {
-                                    anchors.centerIn: parent
-                                    width: 22
-                                    height: 22
-                                    source: "media-skip-forward"
-                                    color: nextMouse.containsMouse ? "#ffffff" : Qt.rgba(1, 1, 1, 0.80)
-                                }
-                                MouseArea {
-                                    id: nextMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        root.wakeControls();
-                                        root.backend.nextTrack();
-                                    }
+                            MouseArea {
+                                id: tbMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: root.pointer
+                                onClicked: {
+                                    root.wakeControls();
+                                    tb.activated();
                                 }
                             }
                         }
 
-                        Text {
-                            anchors.right: parent.right
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: Qt.rgba(1, 1, 1, 0.62)
-                            font.family: "Noto Sans"
-                            font.pixelSize: 11
-                            text: root.backend.formatTimeNs(root.backend.lengthNs)
+                        TransportButton {
+                            icon: "media-skip-backward"
+                            onActivated: root.backend.previousTrack()
+                        }
+
+                        Rectangle {
+                            width: 52
+                            height: 52
+                            radius: 26
+                            color: Qt.rgba(1, 1, 1, playMouse.containsMouse ? 1.0 : 0.92)
+                            scale: playMouse.pressed ? 0.94 : 1.0
+                            Behavior on scale { NumberAnimation { duration: 120 } }
+
+                            Kirigami.Icon {
+                                anchors.centerIn: parent
+                                width: 24
+                                height: 24
+                                source: root.backend.isPlaying ? "media-playback-pause" : "media-playback-start"
+                                color: "#0b0b0f"
+                            }
+
+                            MouseArea {
+                                id: playMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: root.pointer
+                                onClicked: {
+                                    root.wakeControls();
+                                    root.backend.playPause();
+                                }
+                            }
+                        }
+
+                        TransportButton {
+                            icon: "media-skip-forward"
+                            onActivated: root.backend.nextTrack()
+                        }
+                    }
+
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        anchors.top: transportRow.bottom
+                        anchors.topMargin: 10
+                        font.family: root.uiFont
+                        font.pixelSize: 10
+                        font.weight: Font.Bold
+                        font.letterSpacing: 1.0
+                        color: (root.backend.offline && root.backend.lines.length === 0) ? "#fca5a5" : Qt.rgba(1, 1, 1, 0.55)
+                        text: {
+                            if (!root.backend.hasTrack) {
+                                return root.backend.spotifyAuthNeeded ? "AUTH" : "";
+                            }
+                            if (root.backend.retrying || root.backend.alt === "getting") return "SYNCING";
+                            if (root.backend.lines.length === 0) {
+                                if (root.backend.offline) return "OFFLINE";
+                                if (root.backend.alt === "no_lyric") return "NO LYRICS";
+                            }
+                            let mode = root.backend.hasWordSync ? "WORD" : "LINE";
+                            if (root.backend.fromStore) mode = "SAVED • " + mode;
+                            if (root.backend.offline) mode = "OFFLINE • " + mode;
+                            return root.backend.activeSource === "spotify" ? ("SPOTIFY • " + mode) : mode;
                         }
                     }
                 }
@@ -506,13 +523,13 @@ Item {
                     id: cinemaLyricsList
                     anchors.fill: parent
                     clip: true
-                    spacing: Math.max(20, Math.round(root.height * 0.025))
+                    spacing: Math.round(root.lyricFontSize * 0.3)
                     model: root.backend.lines
                     boundsBehavior: Flickable.StopAtBounds
                     highlightRangeMode: root.autoFollow ? ListView.StrictlyEnforceRange : ListView.NoHighlightRange
                     preferredHighlightBegin: height * 0.34
                     preferredHighlightEnd: height * 0.46
-                    highlightMoveDuration: 340
+                    highlightMoveDuration: 520
                     highlightMoveVelocity: -1
 
                     topMargin: Math.round(height * 0.30)
@@ -523,11 +540,30 @@ Item {
                         resumeSyncTimer.restart();
                     }
 
-                    WheelHandler {
-                        onWheel: {
+                    // Lines are built ahead of time, so scrolling never stops to create them
+                    cacheBuffer: Math.max(2000, height * 3)
+
+                    function activeInView() {
+                        const it = itemAtIndex(Math.max(0, root.backend.activeLineIndex));
+                        return it !== null && it.y + it.height > contentY + height * 0.08
+                            && it.y < contentY + height * 0.92;
+                    }
+                    readonly property bool gliding: wheelScroller.gliding
+
+                    LyricWheelScroller {
+                        id: wheelScroller
+                        flickable: cinemaLyricsList
+                        notchStep: root.lyricFontSize * 2.6
+                        touchpadGain: 3.0
+                        onScrolled: {
                             root.autoFollow = false;
                             resumeSyncTimer.restart();
                         }
+                    }
+
+                    WheelHandler {
+                        acceptedDevices: PointerDevice.AllDevices
+                        onWheel: function(event) { wheelScroller.wheel(event); }
                     }
 
                     delegate: Item {
@@ -535,67 +571,205 @@ Item {
                         required property var modelData
                         required property int index
 
+                        readonly property var line: modelData
                         readonly property bool isActive: index === root.backend.activeLineIndex
                         readonly property bool isPast: root.backend.activeLineIndex >= 0 && index < root.backend.activeLineIndex
                         readonly property int dist: Math.abs(index - Math.max(0, root.backend.activeLineIndex))
-                        readonly property real targetOpacity: isActive
-                            ? 1.0
-                            : (isPast ? 0.32 : (dist === 1 ? 0.60 : (dist === 2 ? 0.38 : 0.22)))
-                        readonly property real targetScale: isActive ? 1.0 : 0.91
+                        readonly property bool hovered: cinemaLineMouse.containsMouse
+                        readonly property bool hasWords: line.tokens && line.tokens.length > 0
+                        readonly property bool hasBg: hasWords && line.bgTokens && line.bgTokens.length > 0
+                        readonly property bool opposite: !!line.opposite
+                        // In a duet both sides keep clear of the other: lines use 85% of the width
+                        readonly property real textWidth: (parent ? cinemaLyricsList.width : 0) * (root.hasDuet ? 0.85 : 1) - 12
+                        readonly property real bodyHeight: (hasWords ? cinemaLineContent.contentHeight : 0)
+                            + (hasBg ? bgLine.contentHeight + Math.round(root.lyricFontSize * 0.08) : 0)
+                            + gapDots.height
+
+                        // Spicy Lyrics look: the sung line is crisp and bright; the others fade and
+                        // blur with distance, and come into focus under the mouse or while browsing.
+                        // (Spicy Lyrics: other lines ~50% white, blur 1.25 px per line away, max 6.8 px)
+                        readonly property real targetOpacity: (isActive || hovered) ? 1.0 : (dist <= 4 ? 0.5 : 0.4)
+                        readonly property real targetBlur: (isActive || hovered || !root.autoFollow) ? 0.0
+                            : Math.min(1.25 * dist, 6.83) / 8
+
+                        // Instrumental gap after this line (or during an empty line, e.g. the intro)
+                        readonly property double gapStartNs: hasWords ? line.endNs : line.timeNs
+                        readonly property double gapNs: line.nextTimeNs - gapStartNs
+                        readonly property bool hasGap: gapNs > 4000000000 && index < root.backend.lines.length - 1
+                        readonly property real gapProgress: hasGap
+                            ? Math.max(0, Math.min(1, (root.backend.displayPosNs - gapStartNs) / gapNs))
+                            : 0
+                        readonly property bool inGap: isActive && hasGap
+                            && root.backend.displayPosNs > gapStartNs + 300000000
+                            && root.backend.displayPosNs < line.nextTimeNs - 250000000
 
                         width: cinemaLyricsList.width
-                        height: cinemaLineContent.contentHeight + 16
+                        height: bodyHeight + (hasWords ? Math.round(root.lyricFontSize * 0.18) : 0)
 
                         opacity: targetOpacity
-                        scale: targetScale
-                        transformOrigin: Item.Left
+                        scale: isActive ? 1.0 : 0.98
+                        transformOrigin: opposite ? Item.Right : Item.Left
 
-                        Behavior on opacity { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
-                        Behavior on scale { NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
+                        Behavior on opacity { NumberAnimation { duration: 380; easing.type: Easing.OutCubic } }
+                        Behavior on scale { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
 
+                        property real blurAmount: targetBlur
+                        Behavior on blurAmount { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
+
+                        // Spicy Lyrics hover: a soft light pill grows in behind the line
                         Rectangle {
-                            anchors.fill: parent
-                            anchors.leftMargin: -12
-                            anchors.rightMargin: -12
-                            radius: 12
-                            color: Qt.rgba(1, 1, 1, cinemaLineMouse.containsMouse ? 0.06 : 0.0)
-                            Behavior on color { ColorAnimation { duration: 120 } }
+                            readonly property real pad: Math.round(root.lyricFontSize * 0.22)
+                            readonly property real inkW: Math.max(cinemaLineContent.contentWidth,
+                                cinemaLineDelegate.hasBg ? bgLine.contentWidth : 0)
+                            x: lineBody.x + cinemaLineContent.x + (cinemaLineDelegate.opposite
+                                ? cinemaLineContent.maxWidth - inkW : 0) - pad
+                            y: lineBody.y - pad
+                            width: inkW + 2 * pad
+                            height: lineBody.height - gapDots.height + 2 * pad
+                            visible: cinemaLineDelegate.hasWords
+                            radius: 16
+                            color: Qt.rgba(1, 1, 1, 0.10)
+                            opacity: cinemaLineDelegate.hovered && !cinemaLineDelegate.isActive ? 1 : 0
+                            scale: opacity > 0.5 ? 1.0 : 0.92
+                            Behavior on opacity { NumberAnimation { duration: 250 } }
+                            Behavior on scale { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
                         }
 
-                        SpicyWordLine {
-                            id: cinemaLineContent
+                        Item {
+                            id: lineBody
+                            anchors.left: parent.left
+                            anchors.right: parent.right
                             anchors.verticalCenter: parent.verticalCenter
-                            width: parent.width - 12
-                            maxWidth: parent.width - 12
-                            tokens: cinemaLineDelegate.modelData.tokens
-                            displayPosNs: root.backend.displayPosNs
-                            lineActive: cinemaLineDelegate.isActive
-                            isPastLine: cinemaLineDelegate.isPast
-                            singleLine: false
-                            fontFamily: "Noto Sans"
-                            fontSize: Math.max(24, Math.min(40, Math.round(Math.min(root.width, root.height) * 0.036)))
-                            fontWeight: Font.Bold
-                            baseColor: Qt.rgba(1, 1, 1, 0.34)
-                            litColor: "#ffffff"
-                            accentColor: "#ffffff"
-                            enableGlow: true
-                            prepared: cinemaLineDelegate.dist <= 1
-                            glowLevel: cinemaLineDelegate.isActive ? 1.0 : 0.0
-                            Behavior on glowLevel { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
-                            glowStrength: 0.95
-                            sungGlow: 0.42
-                            glowRadius: 16
+                            height: cinemaLineDelegate.bodyHeight
+
+                            layer.enabled: cinemaLineDelegate.blurAmount > 0.01
+                            layer.effect: MultiEffect {
+                                blurEnabled: true
+                                blur: cinemaLineDelegate.blurAmount
+                                blurMax: 8
+                                autoPaddingEnabled: true
+                            }
+
+                            SpicyWordLine {
+                                id: cinemaLineContent
+                                visible: cinemaLineDelegate.hasWords
+                                x: cinemaLineDelegate.opposite ? parent.width - width : 0
+                                width: cinemaLineDelegate.textWidth
+                                maxWidth: cinemaLineDelegate.textWidth
+                                alignRight: cinemaLineDelegate.opposite
+                                tokens: cinemaLineDelegate.line.tokens
+                                displayPosNs: root.backend.displayPosNs
+                                lineActive: cinemaLineDelegate.isActive
+                                isPastLine: cinemaLineDelegate.isPast
+                                singleLine: false
+                                fontFamily: root.uiFont
+                                fontSize: root.lyricFontSize
+                                fontWeight: Font.ExtraBold
+                                // The sung line: words still to come at half white. Other lines are
+                                // drawn white and dimmed as a whole by the line opacity.
+                                baseColor: cinemaLineDelegate.isActive ? Qt.rgba(1, 1, 1, 0.5) : "#ffffff"
+                                litColor: "#ffffff"
+                                accentColor: "#ffffff"
+                                enableGlow: true
+                                prepared: cinemaLineDelegate.dist <= 1
+                                glowLevel: cinemaLineDelegate.isActive ? 1.0 : 0.0
+                                Behavior on glowLevel { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
+                                glowStrength: 0.6
+                                sungGlow: 0.2
+                                glowRadius: Math.round(root.lyricFontSize * 0.22)
+                            }
+
+                            // Background vocals: smaller and softer, lit word by word like the line
+                            SpicyWordLine {
+                                id: bgLine
+                                visible: cinemaLineDelegate.hasBg
+                                x: cinemaLineContent.x
+                                y: cinemaLineContent.contentHeight + Math.round(root.lyricFontSize * 0.08)
+                                width: cinemaLineDelegate.textWidth
+                                maxWidth: cinemaLineDelegate.textWidth
+                                alignRight: cinemaLineDelegate.opposite
+                                tokens: cinemaLineDelegate.hasBg ? cinemaLineDelegate.line.bgTokens : []
+                                displayPosNs: root.backend.displayPosNs
+                                lineActive: cinemaLineDelegate.isActive
+                                isPastLine: cinemaLineDelegate.isPast
+                                singleLine: false
+                                fontFamily: root.uiFont
+                                fontSize: Math.round(root.lyricFontSize * 0.62)
+                                fontWeight: Font.Bold
+                                opacity: 0.8
+                                baseColor: cinemaLineDelegate.isActive ? Qt.rgba(1, 1, 1, 0.45) : "#ffffff"
+                                litColor: "#ffffff"
+                                accentColor: "#ffffff"
+                                enableGlow: true
+                                prepared: cinemaLineDelegate.hasBg && cinemaLineDelegate.dist <= 1
+                                glowLevel: cinemaLineDelegate.isActive ? 0.7 : 0.0
+                                Behavior on glowLevel { NumberAnimation { duration: 450; easing.type: Easing.OutCubic } }
+                                glowStrength: 0.5
+                                sungGlow: 0.15
+                                glowRadius: Math.round(root.lyricFontSize * 0.16)
+                                motion: 0.8
+                            }
+
+                            // Interlude dots: open up while the music plays on, fill one by one
+                            // across the gap, and breathe gently.
+                            Item {
+                                id: gapDots
+                                x: cinemaLineDelegate.opposite ? parent.width - width : 0
+                                y: cinemaLineDelegate.hasWords
+                                    ? cinemaLineDelegate.bodyHeight - height
+                                    : 0
+                                readonly property real dot: Math.round(root.lyricFontSize * 0.36)
+                                width: dotsRow.implicitWidth * 1.2 + dot // room for the breathing swell
+                                height: cinemaLineDelegate.inGap ? dot * 2.6 : 0
+                                clip: true
+                                Behavior on height { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
+
+                                Row {
+                                    id: dotsRow
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    x: cinemaLineDelegate.opposite ? parent.width - width - gapDots.dot * 0.3 : gapDots.dot * 0.3
+                                    spacing: gapDots.dot * 0.75
+                                    readonly property real breathe: 1 + 0.12 * Math.sin(root.turned * 2 * Math.PI / 1.6)
+                                    scale: breathe
+                                    transformOrigin: cinemaLineDelegate.opposite ? Item.Right : Item.Left
+
+                                    Repeater {
+                                        model: 3
+                                        Rectangle {
+                                            required property int index
+                                            width: gapDots.dot
+                                            height: gapDots.dot
+                                            radius: width / 2
+                                            color: "#ffffff"
+                                            opacity: 0.28 + 0.72 * Math.max(0, Math.min(1,
+                                                (cinemaLineDelegate.gapProgress - index / 3) * 3))
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         MouseArea {
                             id: cinemaLineMouse
                             anchors.fill: parent
                             hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: {
+                            cursorShape: root.pointer
+                            onClicked: function(mouse) {
                                 root.wakeControls();
                                 root.autoFollow = true;
-                                root.backend.seekToLine(cinemaLineDelegate.index);
+                                // A click on a word jumps to that word; anywhere else on the line,
+                                // to the start of the line.
+                                const p = mapToItem(cinemaLineContent, mouse.x, mouse.y);
+                                const i = cinemaLineDelegate.hasWords ? cinemaLineContent.tokenIndexAt(p.x, p.y) : -1;
+                                const pb = mapToItem(bgLine, mouse.x, mouse.y);
+                                const j = cinemaLineDelegate.hasBg ? bgLine.tokenIndexAt(pb.x, pb.y) : -1;
+                                const tk = i > 0 ? cinemaLineDelegate.line.tokens[i]
+                                    : (j >= 0 ? cinemaLineDelegate.line.bgTokens[j] : null);
+                                if (tk) {
+                                    root.backend.seekToNs(Math.max(0, Number(tk.startNs) - root.backend.offsetNs));
+                                } else {
+                                    root.backend.seekToLine(cinemaLineDelegate.index);
+                                }
                             }
                         }
                     }
@@ -604,7 +778,8 @@ Item {
 
             // Instrumental interlude breathing dots
             Row {
-                visible: root.inInterlude && root.backend.hasTrack && root.backend.lines.length > 0
+                // The lyric lines show their own interlude dots; these are for "music only" tracks
+                visible: root.backend.alt === "music" && root.backend.hasTrack && root.backend.lines.length > 0
                 anchors.left: parent.left
                 anchors.bottom: parent.bottom
                 anchors.bottomMargin: 14
@@ -643,7 +818,7 @@ Item {
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.WordWrap
                     color: Qt.rgba(1, 1, 1, 0.78)
-                    font.family: "Noto Sans"
+                    font.family: root.uiFont
                     font.pixelSize: 18
                     font.weight: Font.DemiBold
                     text: {
@@ -684,7 +859,7 @@ Item {
                             anchors.verticalCenter: parent.verticalCenter
                             text: i18n("Retry Sync")
                             color: "#091014"
-                            font.family: "Noto Sans"
+                            font.family: root.uiFont
                             font.pixelSize: 13
                             font.weight: Font.Bold
                         }
@@ -694,9 +869,135 @@ Item {
                         id: cinemaRetryMouse
                         anchors.fill: parent
                         hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
+                        cursorShape: root.pointer
                         onClicked: root.backend.retrySync()
                     }
+                }
+            }
+
+            // Text size: A− / percentage (click = reset) / A+. Also + − 0 on the keyboard.
+            Rectangle {
+                id: sizeControl
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: 14
+                radius: height / 2
+                implicitHeight: 36
+                implicitWidth: sizeRow.implicitWidth + 12
+                color: Qt.rgba(1, 1, 1, sizeHover.hovered ? 0.16 : 0.10)
+                border.width: 1
+                border.color: Qt.rgba(1, 1, 1, 0.12)
+                visible: root.backend.lines.length > 0
+                opacity: (root.controlsActive || sizeHover.hovered) ? 0.96 : 0.0
+                Behavior on opacity { NumberAnimation { duration: 350; easing.type: Easing.OutCubic } }
+                Behavior on color { ColorAnimation { duration: 120 } }
+
+                HoverHandler { id: sizeHover }
+
+                component SizeButton: Item {
+                    id: sizeBtn
+                    property string label
+                    property real step
+                    property bool enabledStep: true
+                    width: 34
+                    height: 30
+                    opacity: enabledStep ? 1 : 0.35
+                    Text {
+                        anchors.centerIn: parent
+                        text: sizeBtn.label
+                        color: sizeBtnMouse.containsMouse && sizeBtn.enabledStep ? "#ffffff" : Qt.rgba(1, 1, 1, 0.80)
+                        font.family: root.uiFont
+                        font.pixelSize: sizeBtn.step > 0 ? 17 : 13
+                        font.weight: Font.Bold
+                    }
+                    MouseArea {
+                        id: sizeBtnMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: root.pointer
+                        onClicked: {
+                            root.wakeControls();
+                            root.fontScaleRequested(root.fontScale + sizeBtn.step);
+                        }
+                    }
+                }
+
+                Row {
+                    id: sizeRow
+                    anchors.centerIn: parent
+                    spacing: 2
+
+                    SizeButton {
+                        anchors.verticalCenter: parent.verticalCenter
+                        label: "A"
+                        step: -0.1
+                        enabledStep: root.fontScale > root.minFontScale + 0.001
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: 46
+                        horizontalAlignment: Text.AlignHCenter
+                        text: Math.round(root.fontScale * 100) + "%"
+                        color: Qt.rgba(1, 1, 1, resetMouse.containsMouse ? 1.0 : 0.70)
+                        font.family: root.uiFont
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                        MouseArea {
+                            id: resetMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: root.pointer
+                            onClicked: {
+                                root.wakeControls();
+                                root.fontScaleRequested(1.0);
+                            }
+                        }
+                        ToolTip.visible: resetMouse.containsMouse
+                        ToolTip.text: i18n("Text size (+ / − keys, click to reset)")
+                        ToolTip.delay: 500
+                    }
+
+                    SizeButton {
+                        anchors.verticalCenter: parent.verticalCenter
+                        label: "A"
+                        step: 0.1
+                        enabledStep: root.fontScale < root.maxFontScale - 0.001
+                    }
+                }
+            }
+
+            // Shown briefly whenever the text size changes
+            Rectangle {
+                id: sizeToast
+                anchors.centerIn: parent
+                radius: 14
+                implicitWidth: sizeToastText.implicitWidth + 32
+                implicitHeight: sizeToastText.implicitHeight + 18
+                color: Qt.rgba(0, 0, 0, 0.55)
+                opacity: 0
+                visible: opacity > 0.01
+                Behavior on opacity { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+
+                function show() {
+                    opacity = 1;
+                    sizeToastTimer.restart();
+                }
+
+                Timer {
+                    id: sizeToastTimer
+                    interval: 900
+                    onTriggered: sizeToast.opacity = 0
+                }
+
+                Text {
+                    id: sizeToastText
+                    anchors.centerIn: parent
+                    text: i18n("Text size %1%", Math.round(root.fontScale * 100))
+                    color: "#ffffff"
+                    font.family: root.uiFont
+                    font.pixelSize: 15
+                    font.weight: Font.Bold
                 }
             }
 
@@ -716,14 +1017,14 @@ Item {
                     anchors.centerIn: parent
                     text: i18n("Resume Sync")
                     color: "#091014"
-                    font.family: "Noto Sans"
+                    font.family: root.uiFont
                     font.pixelSize: 13
                     font.weight: Font.Bold
                 }
 
                 MouseArea {
                     anchors.fill: parent
-                    cursorShape: Qt.PointingHandCursor
+                    cursorShape: root.pointer
                     onClicked: {
                         root.wakeControls();
                         root.autoFollow = true;

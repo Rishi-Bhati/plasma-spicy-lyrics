@@ -37,6 +37,7 @@ To go full screen, click the lyrics in your taskbar and press the **Cinema Mode*
 - **Popup** with album art, a scrolling lyric sheet, a seek bar and playback controls. Click a line to jump to it.
 - **Timing fixer** for songs whose lyrics are early or late. The fix is remembered for that song.
 - **Offline lyrics**: every song you play is saved as a readable `.lrc` file and loads without internet next time. You can drop in your own, or edit them.
+- **Karaoke**: the microphone button (popup) or Karaoke button (full screen, `K`) takes the vocals out of the song as it plays. With an NVIDIA GPU and a Python that has `torch` and `demucs`, HT-Demucs separates them live; the song then plays about 0.8 s late and the lyrics follow by the same amount. Without one, a simple center cancel is used. Set the Python in the widget settings under Karaoke. Works with players whose audio stream has "spotify" in its name, including Spotifast.
 - **Works with any MPRIS player**: Spotify, VLC, mpv, browsers and more.
 - **Spotify Direct** (optional): reads playback from the Spotify Web API and fetches lyrics for upcoming songs early.
 - **Easy on the battery**: animation is capped at 60 fps (30 or the full rate of your screen are in the settings), and nothing runs while it is out of sight.
@@ -68,7 +69,9 @@ kquitapp6 plasmashell; sleep 2; kstart plasmashell
 | `←` / `→` | Back or forward 5 seconds |
 | `P` / `N` | Previous or next song |
 | `↑` / `↓` | Lyrics 10 ms earlier or later (`Shift`: 100 ms) |
-| Mouse wheel | Lyrics 50 ms earlier or later (`Shift`: 10 ms, `Ctrl`: 250 ms) |
+| Mouse wheel | Scroll through the lyrics. With the timing panel open (`O`): lyrics 50 ms earlier or later (`Shift`: 10 ms, `Ctrl`: 250 ms) |
+| `+` / `-` / `0` | Bigger, smaller or default lyric text (Classic theme) |
+| `K` | Karaoke on or off |
 | `O` | Open the timing panel |
 | `T` | Tap when you hear a line start, to set the timing |
 | `Backspace` | Reset the song's timing (with the timing panel open) |
@@ -100,6 +103,7 @@ Everything the widget runs is in `package/contents/ui/`:
 | `tools/lyricsFetch.py` | Finds lyrics: asks all sources, compares them and picks one |
 | `tools/lyricsStore.py` | Saved lyrics and timing fixes |
 | `tools/spotifyDirect.py` | Spotify Direct |
+| `tools/karaoke.py` | Karaoke: moves the player's stream through a vocal remover and back |
 
 `src/lyric-bridge.c` is a small native program that follows your music players over D-Bus (MPRIS) and passes Play, Pause and seek on to them. It and the Python tools talk to the widget over a local WebSocket.
 

@@ -337,7 +337,9 @@ class Track:
     def start_lyrics(self, store_dir, force=False):
         if self.job:
             self.job.cancelled = True
-        if force and self.lyrics.get("provider"):
+        # Retry on the saved copy re-fetches it from every source (and overwrites the save);
+        # Retry on a fresh answer turns that source down and tries the next one.
+        if force and self.lyrics.get("provider") and self.lyrics.get("origin") not in ("store", "file"):
             self.skip.append(self.lyrics["provider"])
         self.job = LyricJob(self.id, _song(self.item), store_dir, force, list(self.skip)) if self.sp_id else None
 

@@ -307,7 +307,7 @@ Item {
                 id: prevMouse
                 anchors.fill: parent
                 hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
+                cursorShape: root.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                 onClicked: {
                     root.wakeControls();
                     root.backend.previousTrack();
@@ -331,7 +331,7 @@ Item {
                 id: nextMouse
                 anchors.fill: parent
                 hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
+                cursorShape: root.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                 onClicked: {
                     root.wakeControls();
                     root.backend.nextTrack();

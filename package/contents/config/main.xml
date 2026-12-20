@@ -21,9 +21,25 @@
       <label>Taskbar text alignment (left, center or right)</label>
       <default>center</default>
     </entry>
+    <entry name="panelMotion" type="Int">
+      <label>How much taskbar lyric letters lift and swell as they are sung, in percent (0 = still)</label>
+      <default>40</default>
+    </entry>
     <entry name="cinemaTheme" type="String">
       <label>Full-screen (Cinema) theme (classic, minimal, chalk or word)</label>
       <default>classic</default>
+    </entry>
+    <entry name="cinemaFontScale" type="Double">
+      <label>Lyric text size in the Classic full-screen theme (1.0 = default)</label>
+      <default>1.0</default>
+    </entry>
+    <entry name="karaokePython" type="String">
+      <label>Python that has torch and demucs, for karaoke on the GPU (empty = python3)</label>
+      <default></default>
+    </entry>
+    <entry name="karaokeEngine" type="String">
+      <label>Karaoke vocal remover (auto, demucs or center)</label>
+      <default>auto</default>
     </entry>
     <entry name="lyricOffsetMs" type="Int">
       <default>60</default>

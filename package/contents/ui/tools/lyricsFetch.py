@@ -108,31 +108,67 @@ def _is_tag(el, name: str) -> bool:
     return isinstance(el.tag, str) and (el.tag == name or el.tag.endswith("}" + name))
 
 
+def _attr(el, name: str) -> str:
+    return next((v for k, v in el.attrib.items() if k == name or k.endswith("}" + name)), "")
+
+
+def _ttml_words(spans, p_begin: int):
+    words = []
+    for sp in spans:
+        wtxt = "".join(sp.itertext())
+        if not wtxt.strip():
+            continue
+        sb = parse_ts_ns(_attr(sp, "begin")) or p_begin
+        se = parse_ts_ns(_attr(sp, "end"))
+        # Syllables of one word follow each other directly; words are separated by a space.
+        if (sp.tail or "")[:1].isspace() and not wtxt.endswith(" "):
+            wtxt += " "
+        words.append({"start": sb, "end": se if se > sb else 0, "word": wtxt})
+    return words
+
+
+def mark_duets(lines, group_agents=()):
+    """Spicy Lyrics style duets: when a song has two or more singers, the lines of every singer
+    but the first are shown on the opposite (right) side. Group lines ("v1000") stay on the left."""
+    people = []
+    for l in lines:
+        a = l.get("agent") or ""
+        if a and a not in group_agents and a not in people:
+            people.append(a)
+    if len(people) < 2:
+        return lines
+    main = "v1" if "v1" in people else people[0]
+    for l in lines:
+        a = l.get("agent") or ""
+        if a and a != main and a not in group_agents:
+            l["opposite"] = True
+    return lines
+
+
 def parse_ttml(xml_text: str):
     if not xml_text or "<tt" not in xml_text:
         return []
     root = ET.fromstring(xml_text)
+    groups = {_attr(a, "id") for a in root.iter() if _is_tag(a, "agent") and _attr(a, "type") == "group"}
+    groups |= {"v1000"}
     lines = []
     for p in root.iter():
         if not _is_tag(p, "p"):
             continue
-        p_begin = parse_ts_ns(p.attrib.get("begin", ""))
-        words = []
+        p_begin = parse_ts_ns(_attr(p, "begin"))
+        words, bg = [], []
         spans = [c for c in p if _is_tag(c, "span")]
         if spans:
+            main_spans = []
             for sp in spans:
-                role = next((v for k, v in sp.attrib.items() if k.endswith("role")), "")
-                if role in ("x-bg", "x-translation", "x-roman"):
-                    continue
-                wtxt = "".join(sp.itertext())
-                if not wtxt.strip():
-                    continue
-                sb = parse_ts_ns(sp.attrib.get("begin", "")) or p_begin
-                se = parse_ts_ns(sp.attrib.get("end", ""))
-                # Syllables of one word follow each other directly; words are separated by a space.
-                if (sp.tail or "")[:1].isspace() and not wtxt.endswith(" "):
-                    wtxt += " "
-                words.append({"start": sb, "end": se if se > sb else 0, "word": wtxt})
+                role = _attr(sp, "role")
+                if role == "x-bg":
+                    # Background vocals: their own timed spans inside one wrapper span
+                    inner = [c for c in sp if _is_tag(c, "span")]
+                    bg.extend(_ttml_words(inner, p_begin) if inner else _ttml_words([sp], p_begin))
+                elif role not in ("x-translation", "x-roman"):
+                    main_spans.append(sp)
+            words = _ttml_words(main_spans, p_begin)
             text = "".join(w["word"] for w in words).strip()
         else:
             text = "".join(p.itertext()).strip()
@@ -140,8 +176,13 @@ def parse_ttml(xml_text: str):
             entry = {"time": p_begin or (words[0]["start"] if words else 0), "line": re.sub(r"\s+", " ", text)}
             if words and any(w["start"] > 0 for w in words):
                 entry["words"] = words
+            if bg:
+                entry["bg"] = bg
+            agent = _attr(p, "agent")
+            if agent:
+                entry["agent"] = agent
             lines.append(entry)
-    return _finish(lines)
+    return _finish(mark_duets(lines, groups))
 
 
 def ttml_duration_ms(xml_text: str) -> float:
@@ -241,22 +282,31 @@ def parse_lyricsfile(text: str):
 def parse_kpoe(data: dict):
     """LyricsPlus JSON (v2)."""
     out = []
+    agents = ((data.get("metadata") or {}).get("agents") or {})
+    groups = {str(a.get("alias") or k) for k, a in agents.items() if isinstance(a, dict) and a.get("type") == "group"}
+    groups |= {"v1000"}
     for l in data.get("lyrics") or []:
-        words = []
+        words, bg = [], []
         for w in l.get("syllabus") or []:
             t = str(w.get("text") or "")
-            if w.get("isBackground") or not t.strip():
+            if not t.strip():
                 continue
             st = int(float(w.get("time") or 0) * MS)
-            words.append({"start": st, "end": st + int(float(w.get("duration") or 0) * MS), "word": t})
+            (bg if w.get("isBackground") else words).append(
+                {"start": st, "end": st + int(float(w.get("duration") or 0) * MS), "word": t})
         text = ("".join(w["word"] for w in words) if words else str(l.get("text") or "")).strip()
         if not text:
             continue
         entry = {"time": int(float(l.get("time") or 0) * MS), "line": re.sub(r"\s+", " ", text)}
         if words and data.get("type") != "Line":
             entry["words"] = words
+            if bg:
+                entry["bg"] = bg
+        singer = str((l.get("element") or {}).get("singer") or "")
+        if singer:
+            entry["agent"] = singer
         out.append(entry)
-    return _finish(out)
+    return _finish(mark_duets(out, groups))
 
 
 _YRC_LINE_RE = re.compile(r"^\[(\d+),(\d+)\](.*)$")
@@ -878,6 +928,10 @@ def needs_check(hit: dict) -> bool:
     return time.time() - float(meta.get("checkedAt") or 0) > 3 * 86400
 
 
+def _has_extras(lines) -> bool:
+    return any(l.get("bg") or l.get("opposite") for l in lines or [])
+
+
 def compare_saved(old_lines, new: Result):
     """Is the fresh answer better than the saved copy? Returns (replace, shift_ms): shift_ms is how
     much later the new timing is, None when the saved copy had different words altogether."""
@@ -892,7 +946,10 @@ def compare_saved(old_lines, new: Result):
         return True, None
     shift = time_shift_ms(old_lines, new.lines)
     better_words = store.word_sync_ratio(new.lines) > store.word_sync_ratio(old_lines) + 0.3
-    if better_words or (shift is not None and abs(shift) > 700):
+    # Copies saved before duets / background vocals were kept pick them up from an equal answer.
+    richer = _has_extras(new.lines) and not _has_extras(old_lines) \
+        and store.word_sync_ratio(new.lines) >= store.word_sync_ratio(old_lines) - 0.05
+    if better_words or richer or (shift is not None and abs(shift) > 700):
         return True, shift or 0.0
     return False, None
 

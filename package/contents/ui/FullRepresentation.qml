@@ -295,6 +295,47 @@ Item {
                     }
 
                     Rectangle {
+                        id: karaokeBtn
+                        Layout.preferredWidth: 24
+                        Layout.preferredHeight: 24
+                        width: 24
+                        height: 24
+                        radius: 12
+                        color: backend.karaokeWanted ? Qt.rgba(1, 1, 1, karaokeMouse.containsMouse ? 0.34 : 0.26)
+                            : Qt.rgba(1, 1, 1, karaokeMouse.containsMouse ? 0.16 : 0.06)
+                        border.width: backend.karaokeState === "error" ? 1 : 0
+                        border.color: Qt.rgba(1, 0.45, 0.4, 0.8)
+                        Behavior on color { ColorAnimation { duration: 120 } }
+
+                        Kirigami.Icon {
+                            anchors.centerIn: parent
+                            width: 14
+                            height: 14
+                            source: "audio-input-microphone-symbolic"
+                            color: "#ffffff"
+                            SequentialAnimation on opacity {
+                                running: backend.karaokeState === "loading" || backend.karaokeState === "waiting"
+                                loops: Animation.Infinite
+                                onRunningChanged: if (!running) parent.opacity = 1
+                                NumberAnimation { to: 0.3; duration: 600; easing.type: Easing.InOutSine }
+                                NumberAnimation { to: 1.0; duration: 600; easing.type: Easing.InOutSine }
+                            }
+                        }
+
+                        MouseArea {
+                            id: karaokeMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: backend.karaokeWanted = !backend.karaokeWanted
+                        }
+
+                        ToolTip.visible: karaokeMouse.containsMouse
+                        ToolTip.text: backend.karaokeTip
+                        ToolTip.delay: 400
+                    }
+
+                    Rectangle {
                         id: cinemaBtn
                         Layout.preferredWidth: 24
                         Layout.preferredHeight: 24
@@ -392,11 +433,20 @@ Item {
                             resumeSyncTimer.restart();
                         }
 
-                        WheelHandler {
-                            onWheel: {
+                        LyricWheelScroller {
+                            id: popupWheelScroller
+                            flickable: lyricsList
+                            notchStep: 110
+                            touchpadGain: 2.5
+                            onScrolled: {
                                 root.autoFollow = false;
                                 resumeSyncTimer.restart();
                             }
+                        }
+
+                        WheelHandler {
+                            acceptedDevices: PointerDevice.AllDevices
+                            onWheel: function(event) { popupWheelScroller.wheel(event); }
                         }
 
                         delegate: Item {

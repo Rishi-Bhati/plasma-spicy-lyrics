@@ -53,6 +53,37 @@ def down(_song):
     raise fetch.NetError("no answer")
 
 
+class VocalsTests(unittest.TestCase):
+    TTML = ('<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><head><metadata>'
+            '<ttm:agent type="person" xml:id="v1"/><ttm:agent type="person" xml:id="v2"/>'
+            '<ttm:agent type="group" xml:id="v1000"/></metadata></head><body><div>'
+            '<p begin="1.0" end="3.0" ttm:agent="v1"><span begin="1.0" end="1.5">I</span> '
+            '<span begin="1.5" end="2.0">need</span> <span begin="2.0" end="2.5">you</span> '
+            '<span ttm:role="x-bg"><span begin="2.2" end="2.6">(You)</span></span></p>'
+            '<p begin="4.0" end="5.0" ttm:agent="v2"><span begin="4.0" end="5.0">Hey</span></p>'
+            '<p begin="6.0" end="7.0" ttm:agent="v1000"><span begin="6.0" end="7.0">Both</span></p>'
+            '</div></body></tt>')
+
+    def test_ttml_background_vocals_and_duet(self):
+        lines = fetch.parse_ttml(self.TTML)
+        self.assertEqual(lines[1]["line"], "I need you")
+        self.assertEqual("".join(w["word"] for w in lines[1]["bg"]), "(You)")
+        self.assertFalse(lines[1].get("opposite"))
+        self.assertTrue(lines[2].get("opposite"))   # the second singer sits on the right
+        self.assertFalse(lines[3].get("opposite"))  # group lines stay left
+
+    def test_lyricsplus_background_vocals(self):
+        data = {"type": "Word", "metadata": {"agents": {"v1": {"type": "person", "alias": "v1"}}}, "lyrics": [
+            {"time": 1000, "text": "Back to you (back)", "element": {"singer": "v1"}, "syllabus": [
+                {"time": 1000, "duration": 300, "text": "Back "}, {"time": 1300, "duration": 300, "text": "to "},
+                {"time": 1600, "duration": 300, "text": "you "},
+                {"time": 1800, "duration": 400, "text": "(back)", "isBackground": True}]}]}
+        lines = fetch.parse_kpoe(data)
+        self.assertEqual(lines[1]["line"], "Back to you")
+        self.assertEqual([w["word"] for w in lines[1]["bg"]], ["(back)"])
+        self.assertFalse(lines[1].get("opposite"))  # one singer: no duet
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -187,8 +218,9 @@ class SpotifyDirectTests(Base):
             self.assertFalse(w.wait(lambda m: m["type"] == "cmd_result", since=n)["ok"])
             n = len(w.msgs)
             w.send(type="cmd", action="retry")
-            w.wait(lambda m: m["type"] == "spotify_tick" and m.get("busy"), since=n)
-            again = w.wait(lambda m: m["type"] == "spotify_tick" and m.get("lines") and not m["busy"], since=n, timeout=8)
+            # Retry on the saved copy fetches it fresh (from every source) instead of the store
+            again = w.wait(lambda m: m["type"] == "spotify_tick" and m.get("lines") and not m["busy"]
+                           and not m["fromStore"], since=n, timeout=8)
             self.assertNotEqual(again["provider"], "")
             w.send(type="cmd", action="standby")
             time.sleep(1)

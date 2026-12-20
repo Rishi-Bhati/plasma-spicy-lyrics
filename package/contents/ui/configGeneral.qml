@@ -13,6 +13,7 @@ KCM.SimpleKCM {
     property alias cfg_panelWidth: panelWidthSpin.value
     property alias cfg_panelFontSize: panelFontSizeSpin.value
     property string cfg_panelTextAlign
+    property alias cfg_panelMotion: panelMotionSlider.value
     property string cfg_cinemaTheme
     property int cfg_maxFps
     property alias cfg_hideWhenIdle: hideWhenIdleCheck.checked
@@ -23,6 +24,8 @@ KCM.SimpleKCM {
     property alias cfg_spotifyRedirectUri: spotifyRedirectField.text
     property alias cfg_saveLyrics: saveLyricsCheck.checked
     property alias cfg_lyricsSaveDir: lyricsDirField.text
+    property alias cfg_karaokePython: karaokePythonField.text
+    property string cfg_karaokeEngine
 
     readonly property string defaultLyricsDir: "~/.local/share/plasma-spicy-lyrics/lyrics"
     readonly property string storeScriptPath: Qt.resolvedUrl("tools/lyricsStore.py").toString().replace(/^file:\/\//, "")
@@ -198,6 +201,25 @@ KCM.SimpleKCM {
             onActivated: root.cfg_panelTextAlign = currentValue
         }
 
+        RowLayout {
+            Kirigami.FormData.label: i18n("Taskbar lyric motion:")
+            spacing: Kirigami.Units.smallSpacing
+
+            Slider {
+                id: panelMotionSlider
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 10
+                from: 0
+                to: 150
+                stepSize: 5
+                snapMode: Slider.SnapAlways
+            }
+
+            Label {
+                Layout.minimumWidth: Kirigami.Units.gridUnit * 4
+                text: panelMotionSlider.value === 0 ? i18n("Still") : i18n("%1%", Math.round(panelMotionSlider.value))
+            }
+        }
+
         SpinBox {
             id: lyricOffsetSpin
             Kirigami.FormData.label: i18n("Default timing offset (ms):")
@@ -284,6 +306,43 @@ KCM.SimpleKCM {
             text: i18n("Themes only change the full-screen window. Brat shows just the current word, centered on lime green in lowercase Calibri with no punctuation, with Previous/Next below it (shown while you move the mouse). Chalk hand-letters the words in pastel chalk on black, in 1-3 colors matched to the album cover, and bends each one into an expression on its beat. Word types the song into a 2003 word processor on a bulging CRT monitor, misspelling and correcting long held words, with red and green underlines for spelling and grammar. You can also switch themes from the full-screen window itself (top-right, when you move the mouse).")
             font: Kirigami.Theme.smallFont
             opacity: 0.7
+        }
+
+        Kirigami.Separator {
+            Kirigami.FormData.isSection: true
+            Kirigami.FormData.label: i18n("Karaoke")
+        }
+
+        ComboBox {
+            id: karaokeEngineCombo
+            Kirigami.FormData.label: i18n("Vocal remover:")
+            model: [
+                { text: i18n("Automatic (GPU if available)"), value: "auto" },
+                { text: i18n("HT-Demucs (AI, needs torch)"), value: "demucs" },
+                { text: i18n("Center cancel (simple, no delay)"), value: "center" }
+            ]
+            textRole: "text"
+            valueRole: "value"
+            currentIndex: {
+                const idx = model.findIndex(item => item.value === root.cfg_karaokeEngine);
+                return idx >= 0 ? idx : 0;
+            }
+            onActivated: root.cfg_karaokeEngine = currentValue
+        }
+
+        TextField {
+            id: karaokePythonField
+            Kirigami.FormData.label: i18n("Python with torch + demucs:")
+            placeholderText: "python3"
+            Layout.fillWidth: true
+        }
+
+        Label {
+            text: i18n("The microphone button in the popup and the Karaoke button in full screen (key K) take the vocals out of the song while it plays. HT-Demucs separates them on the GPU and plays the song about a second late; the lyrics follow automatically. Center cancel removes what sounds the same in both speakers: no setup, but rougher. Point the Python field at a virtual environment that has torch and demucs installed (for example ~/venvs/karaoke/bin/python).")
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
+            wrapMode: Text.Wrap
+            Layout.fillWidth: true
         }
 
         Kirigami.Separator {

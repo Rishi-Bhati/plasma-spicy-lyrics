@@ -285,7 +285,6 @@ def parse_lrc(text: str):
             ewords = list(_ENH_WORD_RE.finditer(content))
             if ewords:
                 words = []
-                plain = []
                 for wi, wm in enumerate(ewords):
                     wt = wm.group(3)
                     wstart = int((int(wm.group(1)) * 60 + float(wm.group(2))) * 1_000_000_000)
@@ -300,13 +299,15 @@ def parse_lrc(text: str):
                         words.append({"start": -1, "end": -1, "word": " "})
                     wt = wt.lstrip(" ")
                     words.append({"start": wstart, "end": 0, "word": wt})
-                    plain.append(wt.strip())
                 # fill word ends from the next word start
                 real_idx = [i for i, w in enumerate(words) if w["start"] >= 0]
                 for a, b in zip(real_idx, real_idx[1:]):
                     if not words[a]["end"]:
                         words[a]["end"] = words[b]["start"]
-                lines.append({"time": ts, "line": " ".join(p for p in plain if p), "words": words})
+                # Syllables of one word carry no space between them ("un", "derstand", "ing"),
+                # so the plain text comes from the words as written, not from joining with spaces.
+                text = re.sub(r"\s+", " ", "".join(w["word"] for w in words)).strip()
+                lines.append({"time": ts, "line": text, "words": words})
             else:
                 lines.append({"time": ts, "line": content})
     try:

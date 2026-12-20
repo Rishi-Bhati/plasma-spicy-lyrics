@@ -208,7 +208,8 @@ Item {
                             glowStrength: 0.85
                             sungGlow: 0.5
                             glowRadius: 8
-                            motion: 0.85
+                            // "Lyric motion" setting: 0 = still letters, 100 = the full wave
+                            motion: Math.max(0, Plasmoid.configuration.panelMotion) / 100
                         }
                     }
                 }
