@@ -461,13 +461,24 @@ def make_engine(kind, block_ms):
             device = "cuda" if info["cuda"] else "cpu"
             block = int(RATE * block_ms / 1000)
             eng = DemucsEngine(block, device)
-            # The first pass is slow (kernel selection); run one warm pass to time steady state.
+            # The first passes are slow (kernel selection, cold GPU clocks), and a single
+            # timed pass can spike and wrongly fall back to center. Time steady state as
+            # the median of several passes after two warm-ups; if that is still too slow,
+            # measure once more (clocks may have ramped up by then) before giving up.
             import numpy as np
             noise = np.random.default_rng(0).standard_normal((block, CHANNELS)).astype(np.float32) * 0.1
             for _ in range(2):
                 eng.process(noise)
-            eng.passMs = eng.lastMs
-            eng.ring.zero_()
+            for attempt in range(2):
+                times = []
+                for _ in range(5):
+                    eng.process(noise)
+                    times.append(eng.lastMs)
+                times.sort()
+                eng.passMs = times[len(times) // 2]
+                eng.ring.zero_()
+                if eng.passMs <= block_ms * 0.85 or kind != "auto":
+                    break
             if eng.passMs > block_ms * 0.85 and kind == "auto":
                 log("GPU too slow for %d ms blocks (%.0f ms a pass), using center" % (block_ms, eng.passMs))
                 return CenterEngine()
