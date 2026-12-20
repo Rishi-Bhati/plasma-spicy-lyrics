@@ -376,6 +376,7 @@ class WarmupTests(unittest.TestCase):
 
     def fake_engine(self, times):
         seq = iter(times)
+        seen = []
 
         class Ring:
             def zero_(self):
@@ -384,8 +385,10 @@ class WarmupTests(unittest.TestCase):
         class Fake:
             name = "demucs-cuda"
             lookahead = 4096
+            sources = ["drums", "bass", "other", "vocals", "guitar", "piano"]
 
-            def __init__(self, block, device):
+            def __init__(self, block, device, model_name="htdemucs"):
+                seen.append(model_name)
                 self.block = block
                 self.ring = Ring()
                 self.lastMs = 0.0
@@ -395,6 +398,7 @@ class WarmupTests(unittest.TestCase):
                 self.lastMs = next(seq, times[-1])
                 return mix
 
+        Fake.seen = seen
         return Fake
 
     def test_cold_clocks_ramp_up_and_engine_is_used(self):
@@ -403,6 +407,13 @@ class WarmupTests(unittest.TestCase):
         eng = karaoke.make_engine("auto", 250)
         self.assertEqual(eng.name, "demucs-cuda")
         self.assertLessEqual(eng.passMs, 250 * 0.85)
+
+    def test_demucs6_uses_six_stem_model(self):
+        karaoke.DemucsEngine = self.fake_engine([280.0] * 20)
+        karaoke.check_engines = lambda: {"center": True, "demucs": True, "cuda": True, "error": ""}
+        eng = karaoke.make_engine("demucs6", 500)
+        self.assertEqual(eng.name, "demucs-cuda")
+        self.assertEqual(karaoke.DemucsEngine.seen, ["htdemucs_6s"])
 
     def test_genuinely_slow_gpu_falls_back_and_marks_slow_fallback(self):
         karaoke.DemucsEngine = self.fake_engine([400.0] * 40)
@@ -449,6 +460,17 @@ class StemMixTests(unittest.TestCase):
     def test_drums_only(self):
         out = self.mix({"vocals": 0.0, "drums": 1.0, "bass": 0.0, "other": 0.0})
         self.assertTrue(self.np.allclose(out, self.denorm["drums"]))
+
+    def test_extra_stems_guitar_piano(self):
+        # The 6-stem model adds guitar/piano keys; gains for them mix the same way.
+        stems = dict(self.raw)
+        stems["guitar"] = self.np.full((2, 4), 0.03125)
+        stems["piano"] = self.np.full((2, 4), 0.015625)
+        part = self.part + stems["guitar"] * 2.0 + 0.01 + stems["piano"] * 2.0 + 0.01
+        gains = {"vocals": 0.0, "drums": 1.0, "bass": 1.0, "other": 1.0, "guitar": 1.0, "piano": 0.0}
+        out = karaoke.mix_with_gains(part, stems, gains, std=2.0, mean=0.01)
+        expected = part - (stems["vocals"] * 2.0 + 0.01) - (stems["piano"] * 2.0 + 0.01)
+        self.assertTrue(self.np.allclose(out, expected))
 
 
 class DefaultGuardTests(unittest.TestCase):

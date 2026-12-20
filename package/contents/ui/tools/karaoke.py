@@ -434,6 +434,7 @@ class CenterEngine:
 
 
 STEM_NAMES = ("vocals", "drums", "bass", "other")
+ALL_STEM_NAMES = STEM_NAMES + ("guitar", "piano")  # extra stems of the 6-stem model
 DEFAULT_GAINS = {"vocals": 0.0, "drums": 1.0, "bass": 1.0, "other": 1.0}  # karaoke
 
 
@@ -454,13 +455,13 @@ def mix_with_gains(part, stems, gains, std, mean):
 class DemucsEngine:
     lookahead = LOOKAHEAD
 
-    def __init__(self, block, device):
+    def __init__(self, block, device, model_name="htdemucs"):
         import numpy as np
         import torch
         from demucs.pretrained import get_model
 
         self.np, self.torch = np, torch
-        model = get_model("htdemucs")
+        model = get_model(model_name)
         model = getattr(model, "models", [model])[0]  # one model, not a bag
         self.model = model.to(device).eval()
         self.device = device
@@ -471,8 +472,8 @@ class DemucsEngine:
         self.ring = torch.zeros(CHANNELS, self.length, device=device)
         self.name = "demucs-" + str(device).split(":")[0]
         self.passMs = 0.0
-        self.gains = dict(DEFAULT_GAINS)      # live-mutable from the widget
-        self.stem_levels = {n: 0.0 for n in STEM_NAMES}
+        self.gains = {n: (0.0 if n == "vocals" else 1.0) for n in self.sources}
+        self.stem_levels = {n: 0.0 for n in self.sources}
 
     def process(self, mix):
         torch = self.torch
@@ -517,12 +518,15 @@ def check_engines():
 
 
 def make_engine(kind, block_ms):
-    if kind in ("auto", "demucs"):
+    if kind in ("auto", "demucs", "demucs6"):
         info = check_engines()
-        if info["demucs"] and (info["cuda"] or kind == "demucs"):
+        forced = kind in ("demucs", "demucs6")
+        if info["demucs"] and (info["cuda"] or forced):
             device = "cuda" if info["cuda"] else "cpu"
             block = int(RATE * block_ms / 1000)
-            eng = DemucsEngine(block, device)
+            # demucs6: 6 stems (adds guitar + piano), slower passes than the 4-stem
+            # model; the widget runs it with 500 ms blocks so it stays realtime.
+            eng = DemucsEngine(block, device, "htdemucs_6s" if kind == "demucs6" else "htdemucs")
             # The first passes are slow (kernel selection, cold GPU clocks: an idle GPU
             # downclocks and early passes can run at half speed), and a single timed pass
             # can spike and wrongly fall back to center for the whole session. Keep
@@ -550,7 +554,7 @@ def make_engine(kind, block_ms):
                 return slow
             log("GPU warmup: median pass %.0f ms over %d passes" % (eng.passMs, len(times)))
             return eng
-        if kind == "demucs":
+        if forced:
             raise RuntimeError("demucs is not available: " + (info["error"] or "no GPU"))
     return CenterEngine()
 
@@ -893,7 +897,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("url", nargs="?", default="")
     ap.add_argument("--match", default="spotify")
-    ap.add_argument("--engine", default="auto", choices=["auto", "demucs", "center"])
+    ap.add_argument("--engine", default="auto", choices=["auto", "demucs", "demucs6", "center"])
     ap.add_argument("--block-ms", type=int, default=250)
     ap.add_argument("--cleanup", action="store_true")
     ap.add_argument("--check", action="store_true")
@@ -930,7 +934,7 @@ def main():
                                 return
                             if msg.get("type") == "stems" and isinstance(msg.get("gains"), dict):
                                 for name, val in msg["gains"].items():
-                                    if name in STEM_NAMES:
+                                    if name in ALL_STEM_NAMES:
                                         try:
                                             stem_state["gains"][name] = max(0.0, min(2.0, float(val)))
                                         except (TypeError, ValueError):
@@ -960,6 +964,8 @@ def main():
         engine = make_engine(args.engine, args.block_ms)
         stem_state["engine"] = engine
         if isinstance(engine, DemucsEngine):
+            for n in engine.sources:
+                stem_state["gains"].setdefault(n, 0.0 if n == "vocals" else 1.0)
             engine.gains = stem_state["gains"]  # shared dict: widget gains apply live
         if ws and isinstance(engine, DemucsEngine):
             def stem_telemetry():
@@ -969,7 +975,7 @@ def main():
                         with ws_lock:
                             ws.send_text(json.dumps(
                                 {"type": "stem_energy",
-                                 **{n: round(float(levels.get(n, 0.0)), 4) for n in STEM_NAMES}}))
+                                 **{n: round(float(levels.get(n, 0.0)), 4) for n in engine.sources}}))
                     except Exception:  # noqa: BLE001
                         g_stop.set()
                         return
@@ -978,6 +984,7 @@ def main():
         if g_stop.is_set():
             return 0
         output = router.setup_sink(lambda: send("waiting", engine=engine.name,
+                                                 sources=list(getattr(engine, "sources", [])),
                                                  fallback=bool(getattr(engine, "slow_fallback", False))))
         if not output or g_stop.is_set():
             return 0
@@ -996,7 +1003,8 @@ def main():
             if delay_ms is None:  # nothing playing through yet
                 delay_ms = (engine.lookahead + pipe.target) / RATE * 1000 + pipe.OUT_MS + pipe.IN_MS
             send("running", engine=engine.name, delayMs=round(delay_ms), passMs=round(pass_ms),
-                 dropouts=dry, output=output, fallback=bool(getattr(engine, "slow_fallback", False)))
+                 dropouts=dry, output=output, sources=list(getattr(engine, "sources", [])),
+                 fallback=bool(getattr(engine, "slow_fallback", False)))
         pipe.run(report)
         return 0
     except Exception as e:  # noqa: BLE001

@@ -67,9 +67,10 @@ Item {
     property string karaokeMessage: ""
     property int karaokeDelayMs: 0
     // Live stem gains for the Cinema stem deck (vocals 0 = karaoke, the daemon default).
-    property var stemGains: ({ "vocals": 0, "drums": 1, "bass": 1, "other": 1 })
+    property var stemGains: ({ "vocals": 0, "drums": 1, "bass": 1, "other": 1, "guitar": 1, "piano": 1 })
+    property var stemSources: []  // stem names the running daemon actually separates
     // Per-stem RMS levels delayed by karaokeDelayMs to align visuals with speaker output.
-    property var stemEnergy: ({ "vocals": 0, "drums": 0, "bass": 0, "other": 0 })
+    property var stemEnergy: ({ "vocals": 0, "drums": 0, "bass": 0, "other": 0, "guitar": 0, "piano": 0 })
     property var _stemEnergyQueue: []
     readonly property bool stemsAvailable: karaokeState === "running"
         && karaokeEngineName.indexOf("demucs") === 0
@@ -1121,7 +1122,9 @@ Item {
         // center engine instead of failing with "Python not found".
         const py = root.karaokePython.trim();
         const args = " " + shellQuote(karaokeScriptPath) + " " + shellQuote(root.serverUrl)
-            + " --engine " + shellQuote(root.karaokeEngine);
+            + " --engine " + shellQuote(root.karaokeEngine)
+            // The 6-stem model passes slower (~285 ms); 500 ms blocks keep it realtime.
+            + (root.karaokeEngine === "demucs6" ? " --block-ms 500" : "");
         const launch = py === "" ? "python3" + args
             : "if [ -x " + shellQuote(py) + " ]; then " + shellQuote(py) + args
               + "; else python3" + args + " --fallback; fi";
@@ -1190,7 +1193,9 @@ Item {
             vocals: Math.max(0, Number(msg.vocals) || 0),
             drums: Math.max(0, Number(msg.drums) || 0),
             bass: Math.max(0, Number(msg.bass) || 0),
-            other: Math.max(0, Number(msg.other) || 0)
+            other: Math.max(0, Number(msg.other) || 0),
+            guitar: Math.max(0, Number(msg.guitar) || 0),
+            piano: Math.max(0, Number(msg.piano) || 0)
         });
         // Safety cap (10 Hz * 12 s) in case samples arrive while timer is stopped.
         if (q.length > 120) {
@@ -1212,7 +1217,8 @@ Item {
         if (latest !== null) {
             root.stemEnergy = {
                 "vocals": latest.vocals, "drums": latest.drums,
-                "bass": latest.bass, "other": latest.other
+                "bass": latest.bass, "other": latest.other,
+                "guitar": latest.guitar || 0, "piano": latest.piano || 0
             };
             return true;
         }
@@ -1221,7 +1227,7 @@ Item {
 
     function clearStemEnergy() {
         root._stemEnergyQueue.length = 0;
-        root.stemEnergy = { "vocals": 0, "drums": 0, "bass": 0, "other": 0 };
+        root.stemEnergy = { "vocals": 0, "drums": 0, "bass": 0, "other": 0, "guitar": 0, "piano": 0 };
     }
 
     function sendStemGains() {
@@ -1231,25 +1237,27 @@ Item {
     }
 
     function setStemGain(name, value) {
-        const g = { "vocals": root.stemGains.vocals, "drums": root.stemGains.drums,
-                    "bass": root.stemGains.bass, "other": root.stemGains.other };
+        const g = Object.assign({}, root.stemGains);
         g[name] = Math.max(0, Math.min(2, Number(value) || 0));
         root.stemGains = g;
         root.sendStemGains();
     }
 
     function setStemPreset(preset) {
-        const presets = {
-            "full":     { "vocals": 1, "drums": 1, "bass": 1, "other": 1 },
-            "karaoke":  { "vocals": 0, "drums": 1, "bass": 1, "other": 1 },
-            "acapella": { "vocals": 1, "drums": 0, "bass": 0, "other": 0 },
-            "drums":    { "vocals": 0, "drums": 1, "bass": 0, "other": 0 },
-            "bass":     { "vocals": 0, "drums": 0, "bass": 1, "other": 0 }
-        };
-        if (presets[preset]) {
-            root.stemGains = presets[preset];
-            root.sendStemGains();
+        const names = root.stemSources && root.stemSources.length > 0 ? root.stemSources
+            : ["vocals", "drums", "bass", "other", "guitar", "piano"];
+        const keep = { "full": null, "karaoke": "not-vocals", "acapella": "vocals",
+                       "drums": "drums", "bass": "bass" }[preset];
+        if (keep === undefined) {
+            return;
         }
+        const g = {};
+        for (let i = 0; i < names.length; i++) {
+            g[names[i]] = (keep === null || keep === "not-vocals") ? (keep === "not-vocals" && names[i] === "vocals" ? 0 : 1)
+                : (names[i] === keep ? 1 : 0);
+        }
+        root.stemGains = g;
+        root.sendStemGains();
     }
 
     function toggleStem(name) {
@@ -1260,6 +1268,9 @@ Item {
         const state = String(msg.state || "");
         if (msg.fallback !== undefined) {
             root.karaokeUsedFallback = Boolean(msg.fallback);
+        }
+        if (msg.sources !== undefined) {
+            root.stemSources = msg.sources || [];
         }
         if (msg.engine && state !== "loading") {
             root.karaokeEngineName = String(msg.engine);

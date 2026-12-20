@@ -319,6 +319,7 @@ KCM.SimpleKCM {
             model: [
                 { text: i18n("Automatic (GPU if available)"), value: "auto" },
                 { text: i18n("HT-Demucs (AI, needs torch)"), value: "demucs" },
+                { text: i18n("HT-Demucs 6-stem: adds guitar & piano (GPU, slower)"), value: "demucs6" },
                 { text: i18n("Center cancel (simple, no delay)"), value: "center" }
             ]
             textRole: "text"

@@ -174,12 +174,15 @@ Window {
 
     readonly property bool stemsAvailable: Boolean(win.backend && win.backend.stemsAvailable)
     property int stemDeckActiveDrags: 0
-    readonly property var stemDefs: [
-        { key: "vocals", label: i18n("Vocals"), hotkey: "1" },
-        { key: "drums", label: i18n("Drums"), hotkey: "2" },
-        { key: "bass", label: i18n("Bass"), hotkey: "3" },
-        { key: "other", label: i18n("Other"), hotkey: "4" }
-    ]
+    readonly property var stemDefs: {
+        const order = ["vocals", "drums", "bass", "piano", "guitar", "other"];
+        const src = (win.backend && win.backend.stemSources) || [];
+        const names = src.length > 0 ? order.filter(k => src.indexOf(k) >= 0)
+                                     : ["vocals", "drums", "bass", "other"];
+        return names.map((k, i) => ({
+            key: k, label: k.charAt(0).toUpperCase() + k.slice(1), hotkey: String(i + 1)
+        }));
+    }
     readonly property var stemPresets: [
         { id: "full", label: i18n("Full Mix"), gains: { vocals: 1, drums: 1, bass: 1, other: 1 } },
         { id: "karaoke", label: i18n("Karaoke"), gains: { vocals: 0, drums: 1, bass: 1, other: 1 } },
@@ -308,17 +311,11 @@ Window {
             } else if (event.key === Qt.Key_Minus || event.key === Qt.Key_Underscore) {
                 win.setFontScale(win.cinemaFontScale - 0.1);
                 event.accepted = true;
-            } else if (event.key === Qt.Key_1 && win.stemsAvailable) {
-                win.backend.toggleStem("vocals");
-                event.accepted = true;
-            } else if (event.key === Qt.Key_2 && win.stemsAvailable) {
-                win.backend.toggleStem("drums");
-                event.accepted = true;
-            } else if (event.key === Qt.Key_3 && win.stemsAvailable) {
-                win.backend.toggleStem("bass");
-                event.accepted = true;
-            } else if (event.key === Qt.Key_4 && win.stemsAvailable) {
-                win.backend.toggleStem("other");
+            } else if (event.key >= Qt.Key_1 && event.key <= Qt.Key_6 && win.stemsAvailable) {
+                const idx = event.key - Qt.Key_1;
+                if (idx < win.stemDefs.length) {
+                    win.backend.toggleStem(win.stemDefs[idx].key);
+                }
                 event.accepted = true;
             } else if (event.key === Qt.Key_0) {
                 if (win.stemsAvailable) {
@@ -424,7 +421,7 @@ Window {
                             readonly property real levelNorm: win.stemLevel(modelData.key)
                             readonly property bool muted: gainValue < 0.01
 
-                            width: 112
+                            width: win.stemDefs.length > 4 ? 92 : 112
                             spacing: 4
 
                             Item {
