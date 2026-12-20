@@ -451,5 +451,54 @@ class StemMixTests(unittest.TestCase):
         self.assertTrue(self.np.allclose(out, self.denorm["drums"]))
 
 
+class DefaultGuardTests(unittest.TestCase):
+    """The silent karaoke sink must never become (or stay) the default output."""
+
+    def setUp(self):
+        self.orig_json = karaoke.pactl_json
+        self.orig_pactl = karaoke.pactl
+        self.orig_default = karaoke.default_sink
+        karaoke.pactl_json = lambda kind: [
+            {"index": 1, "name": "hw"},
+            {"index": 2, "name": karaoke.SINK_NAME},
+            {"index": 3, "name": "spotifast.soloist.x"},
+        ] if kind == "sinks" else []
+
+    def tearDown(self):
+        karaoke.pactl_json = self.orig_json
+        karaoke.pactl = self.orig_pactl
+        karaoke.default_sink = self.orig_default
+
+    def test_restore_prefers_prev_default_when_ours_became_default(self):
+        karaoke.default_sink = lambda: ""  # default_sink() masks our own sink
+        names = {1: "hw", 2: karaoke.SINK_NAME, 3: "spotifast.soloist.x"}
+        dest, unpin = karaoke.resolve_restore_sink(
+            {"follow": True, "output": "", "prev_default": "hw"}, names)
+        self.assertEqual(dest, "hw")
+        self.assertTrue(unpin)
+
+    def test_restore_never_picks_karaoke_or_filter_sink(self):
+        karaoke.default_sink = lambda: ""
+        names = {2: karaoke.SINK_NAME, 3: "spotifast.soloist.x"}
+        dest, _ = karaoke.resolve_restore_sink({"follow": True, "output": ""}, names)
+        self.assertEqual(dest, "")
+
+    def test_guard_default_restores_prev_default(self):
+        calls = []
+
+        def fake_pactl(*args, **kw):
+            calls.append(args[0] if args else "")
+            if args and args[0] == "get-default-sink":
+                return karaoke.SINK_NAME + "\n"
+            return ""
+
+        karaoke.pactl = fake_pactl
+        router = karaoke.Router(["spotify"])
+        router.prev_default = "hw"
+        router.output = "hw"
+        router.guard_default()
+        self.assertIn("set-default-sink", calls)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -194,13 +194,17 @@ def resolve_restore_sink(state, names):
     saved = state.get("output") or ""
     if not follow and saved and saved != SINK_NAME and saved in names.values():
         return saved, False
-    # Following the default output (or the pinned sink vanished): move to the current
-    # default sink before unloading our null sink, then unpin so it keeps following default.
+    # Following the default output (or the pinned sink vanished): prefer the default
+    # from before our sink existed, then the current default (default_sink() is ""
+    # when ours somehow became default), then any real sink that isn't a filter.
+    prev = state.get("prev_default") or ""
+    if prev and prev != SINK_NAME and prev in names.values():
+        return prev, True
     dest = default_sink()
     if dest and dest in names.values():
         return dest, True
     for n in names.values():
-        if n != SINK_NAME:
+        if n != SINK_NAME and not n.startswith("spotifast"):
             return n, True
     return "", True
 
@@ -235,6 +239,10 @@ def cleanup(state=None):
         for node in unpin_nodes:
             unpin(node)
 
+    # Never leave our silent sink as the default output behind us.
+    if pactl("get-default-sink", check=False).strip() == SINK_NAME and dest:
+        pactl("set-default-sink", dest, check=False)
+
     for idx in our_modules():
         pactl("unload-module", str(idx), check=False)
 
@@ -251,6 +259,7 @@ class Router:
         self.words = words
         self.output = ""     # sink the instrumental goes to
         self.follow = True   # ...or wherever the default output is (it can change while on)
+        self.prev_default = ""  # default output before our sink existed (to restore if needed)
         self.moved = []      # node ids we moved, to unpin again afterwards
         self.volumes = {}    # str(sink_input_index) -> orig per-channel volumes during fade-in
         self.module = None
@@ -270,12 +279,16 @@ class Router:
         # The busiest one if several (e.g. a paused tab next to the real player).
         targets.sort(key=lambda s: (s.get("corked", False), -s["index"]))
         first = targets[0]
+        self.prev_default = default_sink()
         self.output = names.get(first["sink"], "")
         node = str(first.get("properties", {}).get("object.id", ""))
         # A stream nobody picked an output for follows the default; so does the instrumental.
         self.follow = (not self.output or self.output == SINK_NAME or node not in pinned_ids())
         if self.follow:
-            self.output = default_sink()
+            self.output = self.prev_default
+        if not self.output or self.output == SINK_NAME:
+            self.output = next((n for n in names.values()
+                                if n != SINK_NAME and not n.startswith("spotifast")), "")
         self.save()
         # Hidden, and never chosen as the default output.
         self.module = pactl("load-module", "module-null-sink", "sink_name=" + SINK_NAME,
@@ -283,7 +296,27 @@ class Router:
                             'sink_properties=device.description="Spicy Lyrics Karaoke"'
                             " node.hidden=true priority.session=0 priority.driver=0"
                             " device.class=filter").strip()
+        # Creating the sink can still make it the default (e.g. the previous default
+        # device just went away); put the real output back so nothing plays into it.
+        if pactl("get-default-sink", check=False).strip() == SINK_NAME and self.prev_default:
+            pactl("set-default-sink", self.prev_default, check=False)
         return self.output
+
+    def guard_default(self):
+        """If our silent sink became the default output (e.g. the real default device
+        disconnected mid-session), restore a real output so pacat's follow-default
+        stream doesn't end up playing into silence."""
+        if pactl("get-default-sink", check=False).strip() != SINK_NAME:
+            return
+        names = sink_names()
+        dest = self.prev_default if self.prev_default in names.values() else ""
+        if not dest and self.output in names.values() and self.output != SINK_NAME:
+            dest = self.output
+        if not dest:
+            dest = next((n for n in names.values()
+                         if n != SINK_NAME and not n.startswith("spotifast")), "")
+        if dest:
+            pactl("set-default-sink", dest, check=False)
 
     def setup(self, waiting):
         output = self.setup_sink(waiting)
@@ -309,7 +342,8 @@ class Router:
         ours = [i for i, n in names.items() if n == SINK_NAME]
         if not ours:
             return
-        state = {"output": self.output, "follow": self.follow, "moved": self.moved}
+        state = {"output": self.output, "follow": self.follow, "moved": self.moved,
+                 "prev_default": self.prev_default}
         dest, should_unpin = resolve_restore_sink(state, names)
         if not dest:
             return
@@ -362,11 +396,12 @@ class Router:
 
     def save(self):
         save_state({"output": self.output, "follow": self.follow,
-                    "moved": self.moved, "volumes": self.volumes})
+                    "moved": self.moved, "volumes": self.volumes,
+                    "prev_default": self.prev_default})
 
     def teardown(self):
         try:
-            cleanup({"output": self.output, "follow": self.follow,
+            cleanup({"output": self.output, "follow": self.follow, "prev_default": self.prev_default,
                      "moved": self.moved, "volumes": self.volumes})
         except Exception as e:  # noqa: BLE001 - best effort while exiting
             log("cleanup failed:", e)
@@ -957,6 +992,7 @@ def main():
 
         def report(delay_ms, pass_ms, dry):
             router.capture()
+            router.guard_default()
             if delay_ms is None:  # nothing playing through yet
                 delay_ms = (engine.lookahead + pipe.target) / RATE * 1000 + pipe.OUT_MS + pipe.IN_MS
             send("running", engine=engine.name, delayMs=round(delay_ms), passMs=round(pass_ms),
