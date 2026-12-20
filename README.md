@@ -33,13 +33,14 @@ To go full screen, click the lyrics in your taskbar and press the **Cinema Mode*
 ## Features
 
 - **Many lyric sources at once**: LyricsPlus, Better Lyrics, LRCLIB, NetEase and Kugou are asked at the same time. The first good answer is shown right away, usually within a second, and sources are compared with each other so that a wrong version is voted out.
-- **Taskbar lyrics** that keep the current word in view, with adjustable width, font size and alignment. Click to open the popup, middle-click to play or pause.
+- **Taskbar lyrics** that keep the current word in view, with adjustable width, font size, alignment and letter motion (0–150%, default 40%, controlling lift and swell, not glow). Click to open the popup, middle-click to play or pause.
 - **Popup** with album art, a scrolling lyric sheet, a seek bar and playback controls. Click a line to jump to it.
+- **Duets and background vocals** (Classic theme): lines from TTML and LyricsPlus sources put the first singer (and group lines) on the left and the second singer on the right. Background vocals sit smaller and dimmer below their line, light up word by word, and stay on the same side.
 - **Timing fixer** for songs whose lyrics are early or late. The fix is remembered for that song.
 - **Offline lyrics**: every song you play is saved as a readable `.lrc` file and loads without internet next time. You can drop in your own, or edit them.
-- **Karaoke**: the microphone button (popup) or Karaoke button (full screen, `K`) takes the vocals out of the song as it plays. With an NVIDIA GPU and a Python that has `torch` and `demucs`, HT-Demucs separates them live; the song then plays about 0.8 s late and the lyrics follow by the same amount. Without one, a simple center cancel is used. Set the Python in the widget settings under Karaoke. Works with players whose audio stream has "spotify" in its name, including Spotifast.
+- **Karaoke**: the microphone button (popup) or Karaoke button (full screen, `K`) takes the vocals out of the song live without saving audio (re-separated each play, and off again after a restart). Under Settings → Karaoke, choose the **Vocal remover** (`auto`, `demucs` or `center`) and set **Python with torch + demucs**. With an NVIDIA GPU, HT-Demucs separates vocals live; the daemon reports its measured delay (about 0.8 s) and the lyrics shift to match. Without `torch` and `demucs` (or if the GPU is too slow in `auto` mode), it falls back to a simple center cancel, and if the configured Python path does not exist it falls back to `python3`. Toggling briefly interrupts audio while the stream is rerouted and buffered. Works with players whose audio stream has "spotify" in its name, including Spotifast (it intercepts Spotifast's filter output stream).
 - **Works with any MPRIS player**: Spotify, VLC, mpv, browsers and more.
-- **Spotify Direct** (optional): reads playback from the Spotify Web API and fetches lyrics for upcoming songs early.
+- **Spotify Direct** (optional): reads playback from the Spotify Web API and fetches lyrics for upcoming songs early. When Spotify or Spotifast is playing the same song locally, play/pause, next, previous and seek go directly over MPRIS instead of the Web API (avoiding a short stop-and-restart gap on Next).
 - **Easy on the battery**: animation is capped at 60 fps (30 or the full rate of your screen are in the settings), and nothing runs while it is out of sight.
 - **Profanity filter**, player priority and hiding when nothing plays.
 
@@ -48,8 +49,8 @@ To go full screen, click the lyrics in your taskbar and press the **Cinema Mode*
 You need KDE Plasma 6, Qt 6 WebSockets (`qt6-websockets`), Python 3, `gcc`, `pkg-config` and the systemd headers (part of `systemd-libs` on Arch, `systemd-devel` on Fedora, `libsystemd-dev` on Debian and Ubuntu; elogind and basu work too).
 
 ```bash
-git clone https://github.com/Wizhill05/ilovelyrics.git
-cd ilovelyrics
+git clone https://github.com/Rishi-Bhati/plasma-spicy-lyrics.git
+cd plasma-spicy-lyrics
 ./install.sh
 ```
 
@@ -68,8 +69,8 @@ kquitapp6 plasmashell; sleep 2; kstart plasmashell
 | `Space` | Play or pause |
 | `←` / `→` | Back or forward 5 seconds |
 | `P` / `N` | Previous or next song |
-| `↑` / `↓` | Lyrics 10 ms earlier or later (`Shift`: 100 ms) |
-| Mouse wheel | Scroll through the lyrics. With the timing panel open (`O`): lyrics 50 ms earlier or later (`Shift`: 10 ms, `Ctrl`: 250 ms) |
+| `↑` / `↓` | Lyrics 10 ms earlier or later (`Shift`: 100 ms); opens the timing panel briefly |
+| Mouse wheel | Scroll through the lyrics in Classic (smooth glide, about a line and a half per notch, scaling with text size; snaps back ~0.75 s after stopping if the current line is still on screen, otherwise shows **Resume Sync**). Only adjusts timing while the timing panel is open (`O`, or briefly after `↑` / `↓`): 50 ms earlier or later (`Shift`: 10 ms, `Ctrl`: 250 ms) |
 | `+` / `-` / `0` | Bigger, smaller or default lyric text (Classic theme) |
 | `K` | Karaoke on or off |
 | `O` | Open the timing panel |
@@ -95,6 +96,7 @@ Everything the widget runs is in `package/contents/ui/`:
 | `LyricBackend.qml` | Playback state, word timing and the lyric clock |
 | `CompactRepresentation.qml`, `FullRepresentation.qml` | Taskbar lyrics and popup |
 | `SpicyWordLine.qml` | The word-by-word sweep and glow |
+| `LyricWheelScroller.qml` | Shared smooth wheel and touchpad scrolling for the Classic theme and popup |
 | `SyncPanel.qml` | Timing panel |
 | `CinemaWindow.qml` | Full-screen window, shortcuts and the list of themes |
 | `ClassicCinemaTheme.qml`, `MinimalCinemaTheme.qml` | Classic and Brat |
@@ -127,6 +129,6 @@ python3 tests/live_fetch.py    # asks the real lyric sources
 
 ## License
 
-[GPL-3.0](LICENSE). Made by [Wizhill05](https://github.com/Wizhill05); early versions by [Rishi-Bhati](https://github.com/Rishi-Bhati/plasma-spicy-lyrics).
+[GPL-3.0](LICENSE). Made by [Rishi-Bhati](https://github.com/Rishi-Bhati/plasma-spicy-lyrics).
 
-Also used: glyphs from the Liberation fonts (SIL OFL 1.1) and the SCOWL word list (notice in `WordList.js`). Asking several lyric sources at once was inspired by [LyricBar](https://github.com/Wizhill05/LyricBar).
+Also used: glyphs from the Liberation fonts (SIL OFL 1.1) and the SCOWL word list (notice in `WordList.js`). Asking several lyric sources at once was inspired by LyricBar.
