@@ -44,6 +44,108 @@ Window {
     property bool syncOpen: false
     property bool syncPinned: false
 
+    // Guitar chords side panel visibility (owned by CinemaWindow; data lives in backend).
+    property bool chordsPanelOpen: false
+
+    function toggleChordsPanel() {
+        wakeControls();
+        chordsPanelOpen = !chordsPanelOpen;
+        if (chordsPanelOpen && win.backend && typeof win.backend.fetchChordsForCurrent === "function") {
+            if (typeof win.backend.hasChordsForCurrent !== "function" || !win.backend.hasChordsForCurrent()) {
+                win.backend.fetchChordsForCurrent(false);
+            }
+        }
+    }
+
+    readonly property var _chordsVersionsSafe: (win.backend && Array.isArray(win.backend.chordsVersions))
+        ? win.backend.chordsVersions : []
+    readonly property var _chordsVersionLabels: _chordsVersionsSafe.map(v => String((v && v.label) || "Chords"))
+    readonly property string _chordsDisplayText: (win.backend && win.backend.displayChordsText)
+        ? String(win.backend.displayChordsText) : ""
+    readonly property int _chordsKeySafe: (win.backend && win.backend.chordsKey !== undefined)
+        ? Number(win.backend.chordsKey) : 0
+    readonly property int _chordsCapoSafe: (win.backend && win.backend.chordsCapo !== undefined)
+        ? Number(win.backend.chordsCapo) : 0
+    readonly property bool _chordsLoadingSafe: Boolean(win.backend && win.backend.chordsLoading)
+    readonly property string _chordsErrorSafe: (win.backend && win.backend.chordsError)
+        ? String(win.backend.chordsError) : ""
+    readonly property int _chordsVersionIndexSafe: (win.backend && win.backend.chordsVersionIndex !== undefined)
+        ? Number(win.backend.chordsVersionIndex) : -1
+
+    function _normLyricForMatch(s) {
+        return String(s || "")
+            .replace(/\[[^\[\]]*\]/g, " ")
+            .toLowerCase()
+            .replace(/[^a-z0-9\u00c0-\u1fff\u3040-\uffff]+/g, " ")
+            .trim();
+    }
+
+    function _escapeHtml(s) {
+        return String(s || "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;");
+    }
+
+    // Recomputes only on activeLineIndex or chord text changes (zero per-frame work).
+    readonly property int activeChordLineIndex: {
+        if (!chordsPanelOpen || _chordsDisplayText === "" || !win.backend || !win.backend.lines) {
+            return -1;
+        }
+        const idx = Number(win.backend.activeLineIndex);
+        if (idx < 0 || idx >= win.backend.lines.length) {
+            return -1;
+        }
+        const cur = _normLyricForMatch(win.backend.lines[idx] ? win.backend.lines[idx].text : "");
+        if (cur.length < 8) {
+            return -1;
+        }
+        const rawLines = _chordsDisplayText.split("\n");
+        for (let i = 0; i < rawLines.length; i++) {
+            const stripped = _normLyricForMatch(rawLines[i]);
+            if (stripped.length >= 8 && (stripped.indexOf(cur) >= 0 || cur.indexOf(stripped) >= 0)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    readonly property string formattedChordsHtml: {
+        if (!chordsPanelOpen || _chordsDisplayText === "") {
+            return "";
+        }
+        const rawLines = _chordsDisplayText.split("\n");
+        const hi = activeChordLineIndex;
+        const sectionRe = /^\s*\[[^\[\]]+\]\s*$/;
+        const out = [];
+        for (let i = 0; i < rawLines.length; i++) {
+            const line = rawLines[i];
+            if (sectionRe.test(line)) {
+                out.push("<span style='color:#8ecae6;font-weight:700;'>" + _escapeHtml(line.trim()) + "</span>");
+            } else {
+                const escaped = _escapeHtml(line).replace(/\[([^\[\]]{1,24})\]/g,
+                    "<span style='color:#ffd166;font-weight:700;'>[$1]</span>");
+                if (i === hi) {
+                    out.push("<span style='background-color:rgba(255,209,102,0.22);color:#ffffff;'>" + escaped + "</span>");
+                } else {
+                    out.push(escaped);
+                }
+            }
+        }
+        return "<pre style='margin:0;white-space:pre-wrap;font-family:monospace;'>" + out.join("\n") + "</pre>";
+    }
+
+    Connections {
+        target: win.backend
+        ignoreUnknownSignals: true
+        function onTrackIdChanged() {
+            if (win.chordsPanelOpen && win.backend && win.backend.hasTrack
+                && typeof win.backend.fetchChordsForCurrent === "function") {
+                win.backend.fetchChordsForCurrent(false);
+            }
+        }
+    }
+
     function openSync(pinned) {
         syncPinned = pinned || syncPinned;
         syncOpen = true;
@@ -407,7 +509,9 @@ Window {
         focus: true
 
         Keys.onEscapePressed: {
-            if (win.syncOpen) {
+            if (win.chordsPanelOpen) {
+                win.chordsPanelOpen = false;
+            } else if (win.syncOpen) {
                 win.closeSync();
             } else {
                 win.closeCinema();
@@ -488,7 +592,7 @@ Window {
         HoverHandler {
             onPointChanged: win.pointerMoved(point.scenePosition)
             // Hide the mouse pointer while idle; it returns on movement.
-            cursorShape: (win.controlsActive || themePopup.visible || win.syncOpen) ? Qt.ArrowCursor : Qt.BlankCursor
+            cursorShape: (win.controlsActive || themePopup.visible || win.syncOpen || win.chordsPanelOpen) ? Qt.ArrowCursor : Qt.BlankCursor
         }
 
         Loader {
@@ -556,7 +660,7 @@ Window {
             acceptedButtons: Qt.NoButton
             hoverEnabled: true
             propagateComposedEvents: true
-            cursorShape: (win.controlsActive || themePopup.visible || win.syncOpen)
+            cursorShape: (win.controlsActive || themePopup.visible || win.syncOpen || win.chordsPanelOpen)
                 ? Qt.ArrowCursor : Qt.BlankCursor
         }
 
@@ -1096,6 +1200,53 @@ Window {
                 ToolTip.delay: 300
             }
 
+            // Guitar chords side panel toggle
+            Rectangle {
+                width: chordsChipRow.implicitWidth + 20
+                height: 34
+                radius: 17
+                color: win.chipFill(chordsChipMouse.containsMouse || win.chordsPanelOpen ? 0.24 : 0.12)
+                border.width: 1
+                border.color: win._chordsErrorSafe !== "" ? Qt.rgba(1, 0.45, 0.4, 0.7) : win.chipFill(0.16)
+                Behavior on color { ColorAnimation { duration: 120 } }
+
+                Row {
+                    id: chordsChipRow
+                    anchors.centerIn: parent
+                    spacing: 6
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "♫"
+                        color: win.chipInk
+                        font.family: "Noto Sans"
+                        font.pixelSize: 14
+                        font.weight: Font.Bold
+                    }
+
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: i18n("Chords")
+                        color: win.chipInk
+                        font.family: "Noto Sans"
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+                }
+
+                MouseArea {
+                    id: chordsChipMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
+                    onClicked: win.toggleChordsPanel()
+                }
+
+                ToolTip.visible: chordsChipMouse.containsMouse
+                ToolTip.text: i18n("Guitar chords (fetch)")
+                ToolTip.delay: 300
+            }
+
             // Clip recorder (Shift+R): red dot blinks while recording/muxing
             Rectangle {
                 width: 34
@@ -1302,6 +1453,439 @@ Window {
                     hoverEnabled: true
                     cursorShape: win.controlsActive ? Qt.PointingHandCursor : Qt.BlankCursor
                     onClicked: win.closeCinema()
+                }
+            }
+        }
+
+        // Guitar chords side panel: stays visible while open regardless of controlsActive fade.
+        Rectangle {
+            id: chordsPanel
+            z: 22
+            visible: win.chordsPanelOpen
+            width: Math.min(Math.max(360, Math.round(win.width * 0.38)), Math.max(280, win.width - 48))
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: parent.right
+            anchors.topMargin: 68
+            anchors.bottomMargin: 24
+            anchors.rightMargin: 24
+            radius: 16
+            color: Qt.rgba(0.04, 0.05, 0.08, 0.88)
+            border.width: 1
+            border.color: Qt.rgba(1, 1, 1, 0.16)
+            clip: true
+
+            Keys.onEscapePressed: {
+                win.chordsPanelOpen = false;
+                keyRoot.forceActiveFocus();
+            }
+
+            // Absorb clicks inside the panel so they don't pass through to the theme.
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.AllButtons
+                cursorShape: Qt.ArrowCursor
+                onPressed: function(mouse) { mouse.accepted = true; }
+            }
+
+            Column {
+                id: chordsHeader
+                anchors.top: parent.top
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.margins: 14
+                spacing: 10
+
+                // Top row: song title, capo badge, close button
+                Item {
+                    width: parent.width
+                    height: 28
+
+                    Row {
+                        anchors.left: parent.left
+                        anchors.right: chordsHeaderActions.left
+                        anchors.rightMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 8
+
+                        Text {
+                            width: Math.min(implicitWidth, parent.width - (capoBadge.visible ? capoBadge.width + 8 : 0))
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: (win.backend && win.backend.chordsTitle)
+                                ? String(win.backend.chordsTitle)
+                                : ((win.backend && win.backend.title) ? String(win.backend.title) : i18n("Guitar Chords"))
+                            color: "#ffffff"
+                            font.family: "Noto Sans"
+                            font.pixelSize: 14
+                            font.weight: Font.Bold
+                            elide: Text.ElideRight
+                        }
+
+                        Rectangle {
+                            id: capoBadge
+                            visible: win._chordsCapoSafe > 0
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: capoText.implicitWidth + 12
+                            height: 22
+                            radius: 11
+                            color: Qt.rgba(1, 0.82, 0.4, 0.20)
+                            border.width: 1
+                            border.color: Qt.rgba(1, 0.82, 0.4, 0.45)
+
+                            Text {
+                                id: capoText
+                                anchors.centerIn: parent
+                                text: i18n("Capo %1", win._chordsCapoSafe)
+                                color: "#ffd166"
+                                font.family: "Noto Sans"
+                                font.pixelSize: 11
+                                font.weight: Font.DemiBold
+                            }
+                        }
+                    }
+
+                    Row {
+                        id: chordsHeaderActions
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 6
+
+                        Rectangle {
+                            width: 26
+                            height: 26
+                            radius: 13
+                            color: chordsRefreshMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.08)
+
+                            Kirigami.Icon {
+                                anchors.centerIn: parent
+                                width: 14
+                                height: 14
+                                source: "view-refresh"
+                                color: "#ffffff"
+                            }
+
+                            MouseArea {
+                                id: chordsRefreshMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (win.backend && typeof win.backend.fetchChordsForCurrent === "function") {
+                                        win.backend.fetchChordsForCurrent(true);
+                                    }
+                                }
+                            }
+
+                            ToolTip.visible: chordsRefreshMouse.containsMouse
+                            ToolTip.text: i18n("Refresh chords")
+                            ToolTip.delay: 300
+                        }
+
+                        Rectangle {
+                            width: 26
+                            height: 26
+                            radius: 13
+                            color: chordsCloseMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.08)
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "×"
+                                color: "#ffffff"
+                                font.family: "Noto Sans"
+                                font.pixelSize: 16
+                                font.weight: Font.Bold
+                            }
+
+                            MouseArea {
+                                id: chordsCloseMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    win.chordsPanelOpen = false;
+                                    keyRoot.forceActiveFocus();
+                                }
+                            }
+
+                            ToolTip.visible: chordsCloseMouse.containsMouse
+                            ToolTip.text: i18n("Close (Esc)")
+                            ToolTip.delay: 300
+                        }
+                    }
+                }
+
+                // Controls row: version ComboBox + transpose [-][offset][+]
+                Item {
+                    width: parent.width
+                    height: 32
+
+                    ComboBox {
+                        id: chordsVersionBox
+                        anchors.left: parent.left
+                        anchors.right: transposeControls.left
+                        anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: 30
+                        enabled: win._chordsVersionLabels.length > 0 && !win._chordsLoadingSafe
+                        model: win._chordsVersionLabels.length > 0 ? win._chordsVersionLabels : [i18n("No versions")]
+                        currentIndex: win._chordsVersionIndexSafe >= 0 ? win._chordsVersionIndexSafe : 0
+                        onActivated: function(index) {
+                            if (win.backend && typeof win.backend.selectChordsVersion === "function") {
+                                win.backend.selectChordsVersion(index);
+                            }
+                            keyRoot.forceActiveFocus();
+                        }
+                    }
+
+                    Row {
+                        id: transposeControls
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 4
+
+                        Rectangle {
+                            width: 28
+                            height: 28
+                            radius: 8
+                            color: transMinusMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                            border.width: 1
+                            border.color: Qt.rgba(1, 1, 1, 0.16)
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "−"
+                                color: "#ffffff"
+                                font.family: "Noto Sans"
+                                font.pixelSize: 14
+                                font.weight: Font.Bold
+                            }
+
+                            MouseArea {
+                                id: transMinusMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (win.backend && typeof win.backend.transposeChords === "function") {
+                                        win.backend.transposeChords(-1);
+                                    }
+                                }
+                            }
+
+                            ToolTip.visible: transMinusMouse.containsMouse
+                            ToolTip.text: i18n("Transpose down 1 semitone")
+                            ToolTip.delay: 300
+                        }
+
+                        Rectangle {
+                            width: 44
+                            height: 28
+                            radius: 8
+                            color: transResetMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.06)
+                            border.width: 1
+                            border.color: win._chordsKeySafe !== 0 ? Qt.rgba(1, 0.82, 0.4, 0.5) : Qt.rgba(1, 1, 1, 0.14)
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: win._chordsKeySafe === 0
+                                    ? "0"
+                                    : (win._chordsKeySafe > 0 ? "+" + win._chordsKeySafe : "−" + Math.abs(win._chordsKeySafe))
+                                color: win._chordsKeySafe !== 0 ? "#ffd166" : "#ffffff"
+                                font.family: "Noto Sans"
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+
+                            MouseArea {
+                                id: transResetMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (win.backend && typeof win.backend.transposeChords === "function") {
+                                        win.backend.transposeChords(0);
+                                    }
+                                }
+                            }
+
+                            ToolTip.visible: transResetMouse.containsMouse
+                            ToolTip.text: i18n("Transpose offset (click to reset)")
+                            ToolTip.delay: 300
+                        }
+
+                        Rectangle {
+                            width: 28
+                            height: 28
+                            radius: 8
+                            color: transPlusMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.10)
+                            border.width: 1
+                            border.color: Qt.rgba(1, 1, 1, 0.16)
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "+"
+                                color: "#ffffff"
+                                font.family: "Noto Sans"
+                                font.pixelSize: 14
+                                font.weight: Font.Bold
+                            }
+
+                            MouseArea {
+                                id: transPlusMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    if (win.backend && typeof win.backend.transposeChords === "function") {
+                                        win.backend.transposeChords(1);
+                                    }
+                                }
+                            }
+
+                            ToolTip.visible: transPlusMouse.containsMouse
+                            ToolTip.text: i18n("Transpose up 1 semitone")
+                            ToolTip.delay: 300
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                id: chordsDivider
+                anchors.top: chordsHeader.bottom
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.topMargin: 10
+                height: 1
+                color: Qt.rgba(1, 1, 1, 0.12)
+            }
+
+            // Body: loading / error / scrollable monospace chord sheet
+            Item {
+                anchors.top: chordsDivider.bottom
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.margins: 12
+
+                Column {
+                    anchors.centerIn: parent
+                    spacing: 10
+                    visible: win._chordsLoadingSafe
+
+                    BusyIndicator {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        running: win._chordsLoadingSafe
+                        width: 32
+                        height: 32
+                    }
+
+                    Text {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        text: i18n("Fetching guitar chords…")
+                        color: Qt.rgba(1, 1, 1, 0.78)
+                        font.family: "Noto Sans"
+                        font.pixelSize: 13
+                    }
+                }
+
+                Column {
+                    anchors.centerIn: parent
+                    width: parent.width - 24
+                    spacing: 12
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe !== ""
+
+                    Text {
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: win._chordsErrorSafe
+                        color: "#ff9b8a"
+                        font.family: "Noto Sans"
+                        font.pixelSize: 13
+                    }
+
+                    Rectangle {
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: retryChordsLabel.implicitWidth + 24
+                        height: 30
+                        radius: 15
+                        color: retryChordsMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.22) : Qt.rgba(1, 1, 1, 0.12)
+                        border.width: 1
+                        border.color: Qt.rgba(1, 1, 1, 0.20)
+
+                        Text {
+                            id: retryChordsLabel
+                            anchors.centerIn: parent
+                            text: i18n("Retry")
+                            color: "#ffffff"
+                            font.family: "Noto Sans"
+                            font.pixelSize: 12
+                            font.weight: Font.DemiBold
+                        }
+
+                        MouseArea {
+                            id: retryChordsMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (win.backend && typeof win.backend.fetchChordsForCurrent === "function") {
+                                    win.backend.fetchChordsForCurrent(true);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Flickable {
+                    id: chordsFlick
+                    anchors.fill: parent
+                    visible: !win._chordsLoadingSafe && win._chordsErrorSafe === "" && win._chordsDisplayText !== ""
+                    clip: true
+                    contentWidth: width
+                    contentHeight: chordsTextEdit.implicitHeight + 16
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                    // Gently scroll to the matched lyric line when activeChordLineIndex changes.
+                    Connections {
+                        target: win
+                        function onActiveChordLineIndexChanged() {
+                            const lineIdx = win.activeChordLineIndex;
+                            if (lineIdx < 0 || chordsFlick.dragging || chordsFlick.flicking) {
+                                return;
+                            }
+                            const totalLines = Math.max(1, win._chordsDisplayText.split("\n").length);
+                            const maxScroll = Math.max(0, chordsFlick.contentHeight - chordsFlick.height);
+                            if (maxScroll <= 0) {
+                                return;
+                            }
+                            const ratio = Math.max(0, Math.min(1, lineIdx / totalLines));
+                            const targetY = Math.max(0, Math.min(maxScroll, ratio * chordsFlick.contentHeight - chordsFlick.height * 0.3));
+                            chordsFlick.contentY = targetY;
+                        }
+                    }
+
+                    TextEdit {
+                        id: chordsTextEdit
+                        width: chordsFlick.width - 10
+                        readOnly: true
+                        selectByMouse: true
+                        activeFocusOnPress: false
+                        wrapMode: TextEdit.Wrap
+                        textFormat: TextEdit.RichText
+                        text: win.formattedChordsHtml
+                        color: Qt.rgba(1, 1, 1, 0.92)
+                        selectionColor: Qt.rgba(1, 0.82, 0.4, 0.35)
+                        selectedTextColor: "#ffffff"
+                        font.family: "Monospace"
+                        font.pixelSize: 13
+                        Keys.onEscapePressed: {
+                            win.chordsPanelOpen = false;
+                            keyRoot.forceActiveFocus();
+                        }
+                    }
                 }
             }
         }

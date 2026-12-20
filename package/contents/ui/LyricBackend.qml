@@ -55,6 +55,7 @@ Item {
     readonly property string fetchScriptPath: toolPath("lyricsFetch.py")
     readonly property string storeScriptPath: toolPath("lyricsStore.py")
     readonly property string karaokeScriptPath: toolPath("karaoke.py")
+    readonly property string chordsScriptPath: toolPath("chordsFetch.py")
 
     // ---- Karaoke ----------------------------------------------------------------------------
     // Vocals are taken out of the playing song live (tools/karaoke.py). Not saved: it is off
@@ -448,7 +449,10 @@ Item {
         }
     }
 
-    onTrackIdChanged: Qt.callLater(root.loadTrackOffset)
+    onTrackIdChanged: {
+        Qt.callLater(root.loadTrackOffset);
+        root.clearChords();
+    }
 
     function offsetArgs(artist, title) {
         return " --artist " + shellQuote(artist) + " --title " + shellQuote(title);
@@ -1655,6 +1659,217 @@ Item {
         id: storeRunner
         onExited: function(cmd, exitCode, exitStatus, stdout) {
             root.handleStoreResult(cmd, stdout);
+        }
+    }
+
+    // ---- Guitar chords ----------------------------------------------------------------------
+    property string chordsText: ""
+    property var chordsVersions: []
+    property int chordsVersionIndex: -1
+    property string chordsTitle: ""
+    property string chordsVersionLabel: ""
+    property int chordsCapo: 0
+    property bool chordsLoading: false
+    property string chordsError: ""
+    property int chordsKey: 0
+    property string chordsTrackKey: ""
+    property string _chordsSearchCmd: ""
+    property string _chordsFetchCmd: ""
+    property string _chordsPendingKey: ""
+    readonly property int _chordsMaxChars: 65536
+    readonly property string displayChordsText: chordsKey === 0
+        ? chordsText
+        : transposeChordsJs(chordsText, chordsKey)
+
+    function currentChordsKey() {
+        return root.trackId + "|" + root.title + "|" + trackArtist();
+    }
+
+    function hasChordsForCurrent() {
+        const key = currentChordsKey();
+        return root.trackId !== "" && root.chordsTrackKey === key
+            && (root.chordsText !== "" || root.chordsVersions.length > 0);
+    }
+
+    function clearChords() {
+        root._chordsSearchCmd = "";
+        root._chordsFetchCmd = "";
+        root._chordsPendingKey = "";
+        root.chordsText = "";
+        root.chordsVersions = [];
+        root.chordsVersionIndex = -1;
+        root.chordsTitle = "";
+        root.chordsVersionLabel = "";
+        root.chordsCapo = 0;
+        root.chordsLoading = false;
+        root.chordsError = "";
+        root.chordsKey = 0;
+        root.chordsTrackKey = "";
+    }
+
+    function transposeChordsJs(text, semitones) {
+        if (!text) {
+            return "";
+        }
+        const shift = ((Math.round(Number(semitones) || 0) % 12) + 12) % 12;
+        if (shift === 0) {
+            return text;
+        }
+        const notes = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+        const toSemi = {
+            "C": 0, "B#": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3,
+            "E": 4, "Fb": 4, "F": 5, "E#": 5, "F#": 6, "Gb": 6,
+            "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11, "Cb": 11
+        };
+        const coreRe = /^([A-G])([#b]?)((?:maj|min|dim|aug|sus|add|m|M|[0-9]+|[#b][0-9]+|\([^)]*\))*)(?:\/([A-G])([#b]?))?$/;
+        return text.replace(/\[([^\[\]\n]{1,24})\]/g, function(full, token) {
+            const m = coreRe.exec(token);
+            if (!m) {
+                return full;
+            }
+            const rIdx = toSemi[m[1] + (m[2] || "")];
+            if (rIdx === undefined) {
+                return full;
+            }
+            const newRoot = notes[(rIdx + shift) % 12];
+            const qual = m[3] || "";
+            if (m[4]) {
+                const bIdx = toSemi[m[4] + (m[5] || "")];
+                const newBass = bIdx !== undefined ? notes[(bIdx + shift) % 12] : (m[4] + (m[5] || ""));
+                return "[" + newRoot + qual + "/" + newBass + "]";
+            }
+            return "[" + newRoot + qual + "]";
+        });
+    }
+
+    function transposeChords(delta) {
+        if (delta === 0) {
+            root.chordsKey = 0;
+            return;
+        }
+        let next = root.chordsKey + Math.round(Number(delta) || 0);
+        while (next > 11) {
+            next -= 12;
+        }
+        while (next < -11) {
+            next += 12;
+        }
+        root.chordsKey = next;
+    }
+
+    function fetchChordsForCurrent(force) {
+        const t = root.title.trim();
+        if (t === "") {
+            root.chordsLoading = false;
+            root.chordsError = i18n("No track playing");
+            return;
+        }
+        if (!force && hasChordsForCurrent()) {
+            return;
+        }
+        const key = currentChordsKey();
+        root._chordsPendingKey = key;
+        root.chordsTrackKey = key;
+        root.chordsLoading = true;
+        root.chordsError = "";
+        root.chordsText = "";
+        root.chordsVersions = [];
+        root.chordsVersionIndex = -1;
+        root.chordsTitle = t;
+        root.chordsVersionLabel = "";
+        root.chordsCapo = 0;
+        root.chordsKey = 0;
+        root._chordsFetchCmd = "";
+        const cmd = uniqueCmd("python3 " + shellQuote(chordsScriptPath) + " search"
+            + " --title " + shellQuote(t)
+            + " --artist " + shellQuote(trackArtist())
+            + (force ? " --no-cache" : ""));
+        root._chordsSearchCmd = cmd;
+        chordsRunner.run(cmd);
+    }
+
+    function selectChordsVersion(index) {
+        const idx = Number(index);
+        if (!Array.isArray(root.chordsVersions) || idx < 0 || idx >= root.chordsVersions.length) {
+            return;
+        }
+        const v = root.chordsVersions[idx];
+        if (!v || !v.url) {
+            return;
+        }
+        root.chordsVersionIndex = idx;
+        root.chordsLoading = true;
+        root.chordsError = "";
+        root.chordsKey = 0;
+        root._chordsPendingKey = root.chordsTrackKey || currentChordsKey();
+        const cmd = uniqueCmd("python3 " + shellQuote(chordsScriptPath) + " fetch"
+            + " --url " + shellQuote(String(v.url))
+            + " --id " + shellQuote(String(v.id || ""))
+            + " --title " + shellQuote(root.title.trim())
+            + " --artist " + shellQuote(trackArtist()));
+        root._chordsFetchCmd = cmd;
+        chordsRunner.run(cmd);
+    }
+
+    function handleChordsResult(cmd, exitCode, stdout, stderr) {
+        if (root.stopping) {
+            return;
+        }
+        const isSearch = cmd !== "" && cmd === root._chordsSearchCmd;
+        const isFetch = cmd !== "" && cmd === root._chordsFetchCmd;
+        if (!isSearch && !isFetch) {
+            return;
+        }
+        if (isSearch) {
+            root._chordsSearchCmd = "";
+        } else {
+            root._chordsFetchCmd = "";
+        }
+        if (root._chordsPendingKey !== currentChordsKey()) {
+            root.chordsLoading = false;
+            return;
+        }
+        let data = null;
+        try {
+            data = JSON.parse(String(stdout || "").trim());
+        } catch (e) {
+            root.chordsLoading = false;
+            const errLine = String(stderr || "").trim().split("\n").pop();
+            root.chordsError = errLine || i18n("Could not parse chord fetcher output");
+            return;
+        }
+        if (!data || !data.ok) {
+            root.chordsLoading = false;
+            root.chordsError = (data && data.error) ? String(data.error) : i18n("Failed to fetch chords");
+            return;
+        }
+        if (isSearch) {
+            const versions = Array.isArray(data.versions) ? data.versions : [];
+            root.chordsVersions = versions;
+            if (versions.length === 0) {
+                root.chordsLoading = false;
+                root.chordsError = i18n("No guitar chords found for this song");
+                return;
+            }
+            root.selectChordsVersion(0);
+            return;
+        }
+        let text = String(data.text || "");
+        if (text.length > root._chordsMaxChars) {
+            text = text.slice(0, root._chordsMaxChars) + "\n…";
+        }
+        root.chordsText = text;
+        root.chordsTitle = String(data.title || root.title || "");
+        root.chordsVersionLabel = String(data.version_label || "");
+        root.chordsCapo = Math.max(0, Math.floor(Number(data.capo) || 0));
+        root.chordsError = "";
+        root.chordsLoading = false;
+    }
+
+    RunCommand {
+        id: chordsRunner
+        onExited: function(cmd, exitCode, exitStatus, stdout, stderr) {
+            root.handleChordsResult(cmd, exitCode, stdout, stderr);
         }
     }
 
